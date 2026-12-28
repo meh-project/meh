@@ -47,7 +47,6 @@ mut allocArenaEnd:uint64 = 0
 mut allocArenaChunkHead:uint64 = 0
 mut allocArenaDirectHead:uint64 = 0
 mut allocArenaMarkHead:uint64 = 0
-mut allocArenaSuspendDepth:int64 = 0
 
 fn allocLockEnter() bool
 {
@@ -518,6 +517,7 @@ fn allocEnsureLock()
 	allocLock = allocMap(AllocLargeLimit / 2 + 8)
 	rawStore32(allocLock, 0, 0)
 	rawStore32(allocLock, 4, 0)
+	rawStore64(allocLock, 8, 0)
 }
 
 // Runtime startup is single-threaded. Initialise the shared allocator lock
@@ -591,7 +591,54 @@ fn runtimeRawRealloc(ptr:uint64, newSize:uint64) uint64
 		base = ptr - AllocHeaderSize
 		if (rawLoadU64(base, 0) != ArenaRawMagic) or (rawLoadU64(base, 8) != (base ^ ArenaRawCheckMagic))
 		{
-			ret runtimeUserRawAlloc(newSize)
+			// Pointer may come from the bump arena or an arena direct block
+			// without a persistent header; preserve up to the mapped upper bound.
+			copyBound:uint64 = 0
+			locked = false
+			if runtimeMultiThreaded
+			{
+				if allocLock == uint(0)
+				{
+					allocEnsureLock()
+				}
+				locked = allocLockEnter()
+			}
+			for d = allocArenaDirectHead; d != 0; d = rawLoadPtr(d, 0)
+			{
+				if (d + AllocHeaderSize) == ptr
+				{
+					pages = rawLoadU64(d, 8)
+					if pages > AllocHeaderSize
+					{
+						copyBound = pages - AllocHeaderSize
+					}
+					break
+				}
+			}
+			if copyBound == uint(0)
+			{
+				for c = allocArenaChunkHead; c != 0; c = rawLoadPtr(c, 0)
+				{
+					chunkEnd = c + rawLoadU64(c, 8)
+					if (ptr >= (c + AllocHeaderSize)) and (ptr < chunkEnd)
+					{
+						copyBound = chunkEnd - ptr
+						break
+					}
+				}
+			}
+			allocLockExit(locked)
+			dst = runtimeUserRawAlloc(newSize)
+			if copyBound > uint(0)
+			{
+				copyLen = copyBound
+				if newSize < copyLen
+				{
+					copyLen = newSize
+				}
+				bytesMoveRaw(dst, ptr, int64(copyLen))
+			}
+			ret dst
 		}
 		block = base - AllocHeaderSize
 		sizeClass:uint64 = rawLoadU64(block, 0)
@@ -799,7 +846,14 @@ fn ArenaRewind(mark:uint64)
 		m = prev
 	}
 	allocArenaMarkHead = mark
-	c = allocArenaChunkHead
+	releaseChunks = allocArenaChunkHead
+	releaseDirects = allocArenaDirectHead
+	allocArenaChunkHead = savedChunk
+	allocArenaCursor = savedCursor
+	allocArenaEnd = savedEnd
+	allocArenaDirectHead = savedDirect
+	allocLockExit(locked)
+	c = releaseChunks
 	for (c != 0) and (c != savedChunk)
 	{
 		next = rawLoadPtr(c, 0)
@@ -807,7 +861,7 @@ fn ArenaRewind(mark:uint64)
 		_ = coroMemRelease(c, size)
 		c = next
 	}
-	d = allocArenaDirectHead
+	d = releaseDirects
 	for (d != 0) and (d != savedDirect)
 	{
 		next = rawLoadPtr(d, 0)
@@ -815,11 +869,6 @@ fn ArenaRewind(mark:uint64)
 		_ = coroMemRelease(d, pages)
 		d = next
 	}
-	allocArenaChunkHead = savedChunk
-	allocArenaCursor = savedCursor
-	allocArenaEnd = savedEnd
-	allocArenaDirectHead = savedDirect
-	allocLockExit(locked)
 }
 
 // ArenaPersistentBegin routes subsequent allocations for the current coroutine
@@ -841,17 +890,18 @@ fn ArenaPersistentBegin()
 			ret
 		}
 	}
-	locked = false
+	if allocLock == uint(0)
+	{
+		allocEnsureLock()
+	}
 	if runtimeMultiThreaded
 	{
-		if allocLock == uint(0)
-		{
-			allocEnsureLock()
-		}
-		locked = allocLockEnter()
+		_ = rawAtomicAdd32(allocLock + 8, 1)
 	}
-	allocArenaSuspendDepth += 1
-	allocLockExit(locked)
+	else
+	{
+		rawStore32(allocLock, 8, rawLoad32(allocLock, 8) + 1)
+	}
 }
 
 // ArenaPersistentEnd balances a prior ArenaPersistentBegin call.
@@ -870,20 +920,43 @@ fn ArenaPersistentEnd()
 			ret
 		}
 	}
-	locked = false
+	if allocLock == uint(0)
+	{
+		ret
+	}
 	if runtimeMultiThreaded
 	{
-		if allocLock == uint(0)
+		for
 		{
-			allocEnsureLock()
+			cur = rawAtomicLoad32(allocLock + 8)
+			if cur <= 0
+			{
+				ret
+			}
+			if rawAtomicCAS32(allocLock + 8, cur, cur - 1) == cur
+			{
+				ret
+			}
 		}
-		locked = allocLockEnter()
 	}
-	if allocArenaSuspendDepth > 0
+	cur = rawLoad32(allocLock, 8)
+	if cur > 0
 	{
-		allocArenaSuspendDepth -= 1
+		rawStore32(allocLock, 8, cur - 1)
 	}
-	allocLockExit(locked)
+}
+
+fn allocArenaSuspended() bool
+{
+	if allocLock == uint(0)
+	{
+		ret false
+	}
+	if runtimeMultiThreaded
+	{
+		ret rawAtomicLoad32(allocLock + 8) != 0
+	}
+	ret rawLoad32(allocLock, 8) != 0
 }
 
 fn allocCoroArenaPersistent() bool
@@ -903,7 +976,7 @@ fn allocCoroArenaPersistent() bool
 
 fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 {
-	if runtimeArenaAllocatorEnabled and (allocArenaSuspendDepth == 0) and (!allocCoroArenaPersistent())
+	if runtimeArenaAllocatorEnabled and (!allocArenaSuspended()) and (!allocCoroArenaPersistent())
 	{
 		if size == 0
 		{
