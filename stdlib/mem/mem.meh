@@ -1,50 +1,184 @@
 @mod mem
 @inc runtime
 
-// Arena marks the current bump-arena position under --memory=arena so a whole
-// compiler or request phase can be reclaimed in O(1) via Reset() / Rewind().
-// Outside --memory=arena (under default ARC), all arena operations are safe
-// no-ops.
+mut liveArenas:[]Arena = nil
+mut freeArenaSlots:[]int64 = nil
+mut nextArenaSlot:int64 = 1
+
+fn arenaTableEnsure()
+{
+	if liveArenas != nil
+	{
+		ret
+	}
+	runtime.ArenaPersistentBegin()
+	liveArenas = make([]Arena, 1024)
+	freeArenaSlots = new([]int64)
+	runtime.ArenaPersistentEnd()
+}
+
+// Arena is an independent slab-owning bump arena under --memory=arena. Each
+// Arena owns its own chunk chain and warm freelist, can be selected as the
+// active allocator via SwitchArena, rewound in hot loops without unmapping,
+// and independently destroyed to return physical pages to the OS. Outside
+// --memory=arena (under default ARC), all Arena operations are safe no-ops.
 class Arena
 {
-	mark:uint64
+	handle:uint64
+	slotID:int64
 
-	fn init()
+	fn init(handle:uint64, slotID:int64)
 	{
-		self.mark = runtime.ArenaMark()
+		self.handle = handle
+		self.slotID = slotID
 	}
 
-	// Reset rewinds the active bump arena back to this Arena's mark, unmapping
-	// any chunks and large direct blocks allocated since NewArena().
+	// Mark records the current high-water mark inside this arena for a
+	// matching Rewind(mark) call.
+	fn Mark() uint64
+	{
+		ret runtime.ArenaHandleMark(self.handle)
+	}
+
+	// Rewind resets this arena's bump cursor back to mark, keeping rewound
+	// chunks warm in this arena's freelist without unmapping them.
+	fn Rewind(mark:uint64)
+	{
+		runtime.ArenaHandleRewind(self.handle, mark)
+	}
+
+	// Reset rewinds this arena to empty, keeping at most one chunk warm and
+	// unmapping any extra chunks and large direct blocks.
 	fn Reset()
 	{
-		runtime.ArenaRewind(self.mark)
+		runtime.ArenaHandleReset(self.handle)
 	}
 
-	// Rewind is an alias for Reset.
-	fn Rewind()
+	// Destroy unmaps all chunks and large direct blocks owned by this arena,
+	// immediately returning physical pages to the OS. If this arena is
+	// currently active, SwitchArena automatically reverts to the global arena.
+	fn Destroy()
 	{
-		runtime.ArenaRewind(self.mark)
+		h = self.handle
+		if h == uint64(0)
+		{
+			ret
+		}
+		slot = self.slotID
+		self.handle = 0
+		self.slotID = 0
+		if slot > 0
+		{
+			coroStateLockEnter()
+			if (liveArenas != nil) and (slot < len(liveArenas))
+			{
+				liveArenas[slot] = nil
+				runtime.ArenaPersistentBegin()
+				append(freeArenaSlots, slot)
+				runtime.ArenaPersistentEnd()
+			}
+			coroStateLockExit()
+		}
+		runtime.ArenaDestroy(h)
+	}
+
+	// BytesUsed returns the total mapped bytes currently owned by this arena.
+	fn BytesUsed() int64
+	{
+		ret runtime.ArenaHandleBytesUsed(self.handle)
 	}
 }
 
-// NewArena creates a scoped resettable arena marker at the current high-water
-// point. Typical usage:
-//
-//	arena = mem.NewArena()
-//	defer arena.Reset()
+// NewArena creates a new independent slab-owning arena. Outside --memory=arena
+// it returns a lightweight no-op handle.
 fn NewArena() Arena
 {
-	ret new Arena
+	if !runtime.ArenaActive()
+	{
+		ret new Arena(0, 0)
+	}
+	h = runtime.ArenaCreate()
+	if h == uint64(0)
+	{
+		ret new Arena(0, 0)
+	}
+	coroStateLockEnter()
+	arenaTableEnsure()
+	slot:int64 = 0
+	if len(freeArenaSlots) > 0
+	{
+		last = len(freeArenaSlots) - 1
+		slot = freeArenaSlots[last]
+		truncate(freeArenaSlots, last)
+	}
+	else
+	{
+		slot = nextArenaSlot
+		nextArenaSlot += 1
+		if slot >= len(liveArenas)
+		{
+			runtime.ArenaPersistentBegin()
+			grown = make([]Arena, len(liveArenas) * 2)
+			for i = 0; i < len(liveArenas); i += 1
+			{
+				grown[i] = liveArenas[i]
+			}
+			liveArenas = grown
+			runtime.ArenaPersistentEnd()
+		}
+	}
+	runtime.ArenaPersistentBegin()
+	a = new Arena(h, slot)
+	runtime.ArenaPersistentEnd()
+	liveArenas[slot] = a
+	runtime.ArenaSetSlot(h, slot)
+	coroStateLockExit()
+	ret a
 }
 
-// Mark returns a raw arena high-water mark for manual Rewind(mark) pairs.
+// SwitchArena switches the current thread/coroutine's active bump allocator to
+// a (passing nil selects the global arena) and returns the previous Arena
+// handle (nil for the global arena). Safe no-op returning nil outside
+// --memory=arena.
+fn SwitchArena(a:Arena) Arena
+{
+	if !runtime.ArenaActive()
+	{
+		ret nil
+	}
+	h:uint64 = 0
+	if a != nil
+	{
+		h = a.handle
+	}
+	prevSlot = runtime.ArenaSwitchSlot(h)
+	if prevSlot <= 0
+	{
+		ret nil
+	}
+	if (liveArenas != nil) and (prevSlot < 1024)
+	{
+		ret liveArenas[prevSlot]
+	}
+	coroStateLockEnter()
+	prev:Arena = nil
+	if (liveArenas != nil) and (prevSlot < len(liveArenas))
+	{
+		prev = liveArenas[prevSlot]
+	}
+	coroStateLockExit()
+	ret prev
+}
+
+// Mark returns a raw arena high-water mark on the currently active arena (or
+// the global arena if none is selected) for manual Rewind(mark) pairs.
 fn Mark() uint64
 {
 	ret runtime.ArenaMark()
 }
 
-// Rewind releases all arena allocations made after mark.
+// Rewind releases arena allocations made after mark on the currently active
+// arena (or the global arena if none is selected).
 fn Rewind(mark:uint64)
 {
 	runtime.ArenaRewind(mark)
@@ -56,15 +190,17 @@ fn Active() bool
 	ret runtime.ArenaActive()
 }
 
-// BytesUsed returns the total mapped bytes currently held by the bump arena.
+// BytesUsed returns the total mapped bytes currently held by the global bump
+// arena plus all live independent arenas.
 fn BytesUsed() int64
 {
 	ret runtime.ArenaBytesUsed()
 }
 
 // Permanent executes body with allocations routed to the persistent allocator
-// tier so objects created inside body survive Arena.Reset() and mem.Rewind()
-// under --memory=arena. Outside --memory=arena it simply calls body().
+// tier so objects created inside body survive Arena.Reset(), Arena.Destroy(),
+// and Rewind() under --memory=arena. Outside --memory=arena it simply calls
+// body().
 fn Permanent(body:fn ())
 {
 	runtime.ArenaPersistentBegin()

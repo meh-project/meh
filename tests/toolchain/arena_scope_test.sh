@@ -25,7 +25,9 @@ mut persistentMsg:string = ""
 fn runPhase(seed:int64) int64
 {
 	arena = mem.NewArena()
-	defer arena.Reset()
+	prev = mem.SwitchArena(arena)
+	defer arena.Destroy()
+	defer mem.SwitchArena(prev)
 
 	// Allocate > 12 MiB of small chunks + a 4 MiB large direct block
 	total:int64 = 0
@@ -39,6 +41,131 @@ fn runPhase(seed:int64) int64
 	big[100] = byte(seed & 255)
 	total += int64(big[100])
 	ret total
+}
+
+fn testIndependentArenas(active:bool)
+{
+	// 1. Phase ping-pong: feArena -> irArena -> feArena.Destroy() -> optArena -> irArena.Destroy()
+	baseBytes = mem.BytesUsed()
+	feArena = mem.NewArena()
+	prev0 = mem.SwitchArena(feArena)
+	if active and (prev0 != nil)
+	{
+		println("FAIL: expected nil prev from global arena")
+		exit(1)
+	}
+	feData = make([]byte, 6291456)
+	feData[0] = 17
+	feData[6291455] = 31
+	for i = 0; i < 16; i += 1
+	{
+		c = make([]byte, 524288)
+		c[0] = byte(i + 1)
+	}
+	feBytes = feArena.BytesUsed()
+	if active and (feBytes < 12582912)
+	{
+		println("FAIL: feArena bytes too small: " + feBytes.str())
+		exit(1)
+	}
+
+	// Switch to irArena while feArena is still live and readable
+	irArena = mem.NewArena()
+	prev1 = mem.SwitchArena(irArena)
+	if active and (prev1 != feArena)
+	{
+		println("FAIL: SwitchArena did not return feArena")
+		exit(1)
+	}
+	irData = make([]byte, 1048576)
+	irData[0] = feData[0] + 1
+	irData[1048575] = feData[6291455] + 1
+	for i = 0; i < 8; i += 1
+	{
+		c = make([]byte, 524288)
+		c[0] = byte(i + 10)
+	}
+	// Persistent allocation while inside irArena must survive irArena.Destroy()
+	mem.EnterPersistent()
+	keptStr = "survived-" + "irArena-" + "destroy"
+	mem.ExitPersistent()
+
+	// Destroy feArena while irArena is active
+	feArena.Destroy()
+	feArena.Destroy() // double-destroy must be a safe no-op
+	if active and (feArena.BytesUsed() != 0)
+	{
+		println("FAIL: feArena still owns bytes after Destroy: " + feArena.BytesUsed().str())
+		exit(1)
+	}
+	// irData must remain intact after feArena.Destroy()
+	if (irData[0] != 18) or (irData[1048575] != 32)
+	{
+		println("FAIL: irData corrupted by feArena.Destroy")
+		exit(1)
+	}
+
+	// Per-arena Mark/Rewind keeps slabs warm without unmapping
+	irBeforeRewind = irArena.BytesUsed()
+	m = irArena.Mark()
+	for i = 0; i < 16; i += 1
+	{
+		s = make([]byte, 524288)
+		s[0] = byte(i)
+	}
+	irPeak = irArena.BytesUsed()
+	irArena.Rewind(m)
+	irAfterRewind = irArena.BytesUsed()
+	if active and (irAfterRewind < irPeak)
+	{
+		println("FAIL: irArena.Rewind unmapped warm chunks: peak=" + irPeak.str() + " after=" + irAfterRewind.str())
+		exit(1)
+	}
+	if active and (irPeak <= irBeforeRewind)
+	{
+		println("FAIL: irArena did not grow before Rewind")
+		exit(1)
+	}
+	// Global mem.Mark / mem.Rewind operates on the active arena
+	gm = mem.Mark()
+	_ = make([]byte, 262144)
+	mem.Rewind(gm)
+
+	// Reset drops extra chunks down to <= 1 warm 4 MiB chunk
+	irArena.Reset()
+	irAfterReset = irArena.BytesUsed()
+	if active and (irAfterReset > 4194304)
+	{
+		println("FAIL: irArena.Reset retained too many bytes: " + irAfterReset.str())
+		exit(1)
+	}
+
+	// Destroying the currently active arena automatically reverts to global arena
+	irArena.Destroy()
+	if active and (irArena.BytesUsed() != 0)
+	{
+		println("FAIL: irArena still owns bytes after Destroy")
+		exit(1)
+	}
+	if keptStr != "survived-irArena-destroy"
+	{
+		println("FAIL: persistent string corrupted after irArena.Destroy")
+		exit(1)
+	}
+	// Allocating now must work on the global arena
+	afterGlobal = make([]byte, 1024)
+	afterGlobal[0] = 77
+	if afterGlobal[0] != 77
+	{
+		println("FAIL: post-destroy global allocation failed")
+		exit(1)
+	}
+	endBytes = mem.BytesUsed()
+	if active and (endBytes > (baseBytes + 4194304))
+	{
+		println("FAIL: total BytesUsed did not drop after Destroy: base=" + baseBytes.str() + " end=" + endBytes.str())
+		exit(1)
+	}
 }
 
 @unsafe
@@ -101,7 +228,10 @@ fn main()
 	// initialised INSIDE an arena scope must survive mem.Rewind(m).
 	probePersistentAcrossRewind()
 
-	baseArena = mem.NewArena()
+	// Probe 2: independent slab-owning arenas (phase ping-pong, warm rewind, reset, destroy)
+	testIndependentArenas(active)
+
+	baseMark = mem.Mark()
 	before = mem.BytesUsed()
 
 	// Run 5 phases: in arena mode, bytes used must return to baseline after each phase
@@ -147,7 +277,7 @@ fn main()
 		println("FAIL: outer rewind did not drop peak=" + peak.str() + " after=" + afterOuter.str())
 		exit(1)
 	}
-	baseArena.Reset()
+	mem.Rewind(baseMark)
 
 	if sum == 0
 	{

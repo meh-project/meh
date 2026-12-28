@@ -19,6 +19,20 @@ const AllocArenaMaxBump:uint64 = 2097152
 const ArenaRawMagic:uint64 = 0x4D45485241573031
 const ArenaRawCheckMagic:uint64 = 0x9E3779B97F4A7C15
 const ArenaMarkMagic:uint64 = 0x4D45484D41524B31
+const ArenaDescMagic:uint64 = 0x4D45484152454E41
+const ArenaDescSize:uint64 = 96
+const ArenaOffMagic:int64 = 0
+const ArenaOffCursor:int64 = 8
+const ArenaOffEnd:int64 = 16
+const ArenaOffChunkHead:int64 = 24
+const ArenaOffWarmHead:int64 = 32
+const ArenaOffDirectHead:int64 = 40
+const ArenaOffMarkHead:int64 = 48
+const ArenaOffLock:int64 = 56
+const ArenaOffPrevLive:int64 = 64
+const ArenaOffNextLive:int64 = 72
+const ArenaOffMappedBytes:int64 = 80
+const ArenaOffSlotID:int64 = 88
 const DirectFlag:uint64 = 0x8000000000000000
 const AllocWorkerCacheClasses:int64 = 22
 const AllocWorkerCacheMax:int64 = 256
@@ -48,6 +62,8 @@ mut allocArenaChunkHead:uint64 = 0
 mut allocArenaSpareChunk:uint64 = 0
 mut allocArenaDirectHead:uint64 = 0
 mut allocArenaMarkHead:uint64 = 0
+mut allocActiveArena:uint64 = 0
+mut allocArenaLiveHead:uint64 = 0
 
 fn allocLockEnter() bool
 {
@@ -628,6 +644,36 @@ fn runtimeRawRealloc(ptr:uint64, newSize:uint64) uint64
 					}
 				}
 			}
+			if copyBound == uint(0)
+			{
+				for desc = allocArenaLiveHead; (desc != 0) and (copyBound == uint(0)); desc = rawLoadPtr(desc, ArenaOffNextLive)
+				{
+					for d = rawLoadPtr(desc, ArenaOffDirectHead); d != 0; d = rawLoadPtr(d, 0)
+					{
+						if (d + AllocHeaderSize) == ptr
+						{
+							pages = rawLoadU64(d, 8)
+							if pages > AllocHeaderSize
+							{
+								copyBound = pages - AllocHeaderSize
+							}
+							break
+						}
+					}
+					if copyBound == uint(0)
+					{
+						for c = rawLoadPtr(desc, ArenaOffChunkHead); c != 0; c = rawLoadPtr(c, 0)
+						{
+							chunkEnd = c + rawLoadU64(c, 8)
+							if (ptr >= (c + AllocHeaderSize)) and (ptr < chunkEnd)
+							{
+								copyBound = chunkEnd - ptr
+								break
+							}
+						}
+					}
+				}
+			}
 			allocLockExit(locked)
 			dst = runtimeUserRawAlloc(newSize)
 			if copyBound > uint(0)
@@ -741,7 +787,8 @@ fn ArenaActive() bool
 	ret runtimeArenaAllocatorEnabled
 }
 
-// ArenaBytesUsed returns total mapped arena bytes (chunks plus large direct blocks).
+// ArenaBytesUsed returns total mapped arena bytes (global chunks, large direct
+// blocks, and all live independent arenas).
 fn ArenaBytesUsed() int64
 {
 	if !runtimeArenaAllocatorEnabled
@@ -766,8 +813,474 @@ fn ArenaBytesUsed() int64
 	{
 		total += rawLoadU64(d, 8)
 	}
+	for desc = allocArenaLiveHead; desc != 0; desc = rawLoadPtr(desc, ArenaOffNextLive)
+	{
+		total += rawLoadU64(desc, ArenaOffMappedBytes)
+	}
 	allocLockExit(locked)
 	ret int64(total)
+}
+
+fn allocActiveArenaGet() uint64
+{
+	if coroContextActive
+	{
+		coro = runtimeCurrentCoro()
+		if coro != uint(0)
+		{
+			ret rawLoadU64(coro, CoroDescriptorActiveArenaOffset)
+		}
+	}
+	ret allocActiveArena
+}
+
+fn allocActiveArenaSet(handle:uint64) uint64
+{
+	if coroContextActive
+	{
+		coro = runtimeCurrentCoro()
+		if coro != uint(0)
+		{
+			prev = rawLoadU64(coro, CoroDescriptorActiveArenaOffset)
+			rawStore64(coro, CoroDescriptorActiveArenaOffset, handle)
+			ret prev
+		}
+	}
+	prev = allocActiveArena
+	allocActiveArena = handle
+	ret prev
+}
+
+fn allocArenaDescLockEnter(desc:uint64) bool
+{
+	if !runtimeMultiThreaded
+	{
+		ret false
+	}
+	lockAddr = desc + uint64(ArenaOffLock)
+	for
+	{
+		for rawAtomicLoad32(lockAddr) != 0
+		{
+			rawCpuRelax()
+		}
+		if rawAtomicCAS32(lockAddr, 0, 1) == 0
+		{
+			ret true
+		}
+	}
+}
+
+fn allocArenaDescLockExit(desc:uint64, locked:bool)
+{
+	if locked
+	{
+		rawAtomicStore32(desc + uint64(ArenaOffLock), 0)
+	}
+}
+
+fn allocArenaDescNewChunk(desc:uint64)
+{
+	warm = rawLoadPtr(desc, ArenaOffWarmHead)
+	chunk:uint64 = 0
+	if warm != uint64(0)
+	{
+		rawStorePtr(desc, ArenaOffWarmHead, rawLoadPtr(warm, 0))
+		chunk = warm
+	}
+	else
+	{
+		chunk = allocMap(AllocArenaChunkSize)
+		rawStore64(desc, ArenaOffMappedBytes, rawLoadU64(desc, ArenaOffMappedBytes) + AllocArenaChunkSize)
+	}
+	rawStorePtr(chunk, 0, rawLoadPtr(desc, ArenaOffChunkHead))
+	rawStore64(chunk, 8, AllocArenaChunkSize)
+	rawStorePtr(desc, ArenaOffChunkHead, chunk)
+	rawStore64(desc, ArenaOffCursor, chunk + AllocHeaderSize)
+	rawStore64(desc, ArenaOffEnd, chunk + AllocArenaChunkSize)
+}
+
+fn allocArenaDescBump(desc:uint64, aligned:uint64) uint64
+{
+	if aligned > AllocArenaMaxBump
+	{
+		page = uint(RuntimePageSize)
+		total = aligned + AllocHeaderSize
+		pages = ((total + page - 1) / page) * page
+		base = allocMap(pages)
+		locked = allocArenaDescLockEnter(desc)
+		rawStorePtr(base, 0, rawLoadPtr(desc, ArenaOffDirectHead))
+		rawStore64(base, 8, pages)
+		rawStorePtr(desc, ArenaOffDirectHead, base)
+		rawStore64(desc, ArenaOffMappedBytes, rawLoadU64(desc, ArenaOffMappedBytes) + pages)
+		allocArenaDescLockExit(desc, locked)
+		ret base + AllocHeaderSize
+	}
+	locked = allocArenaDescLockEnter(desc)
+	cursor = rawLoadU64(desc, ArenaOffCursor)
+	end = rawLoadU64(desc, ArenaOffEnd)
+	if (end - cursor) < aligned
+	{
+		allocArenaDescNewChunk(desc)
+		cursor = rawLoadU64(desc, ArenaOffCursor)
+	}
+	rawStore64(desc, ArenaOffCursor, cursor + aligned)
+	allocArenaDescLockExit(desc, locked)
+	ret cursor
+}
+
+// ArenaCreate allocates a new independent slab-owning arena descriptor.
+// Returns 0 outside --memory=arena.
+fn ArenaCreate() uint64
+{
+	if !runtimeArenaAllocatorEnabled
+	{
+		ret 0
+	}
+	desc = allocInternal(ArenaDescSize)
+	for off = 0; off < int64(ArenaDescSize); off += 8
+	{
+		rawStore64(desc, off, 0)
+	}
+	rawStore64(desc, ArenaOffMagic, ArenaDescMagic)
+	locked = false
+	if runtimeMultiThreaded
+	{
+		if allocLock == uint(0)
+		{
+			allocEnsureLock()
+		}
+		locked = allocLockEnter()
+	}
+	head = allocArenaLiveHead
+	rawStorePtr(desc, ArenaOffPrevLive, 0)
+	rawStorePtr(desc, ArenaOffNextLive, head)
+	if head != uint64(0)
+	{
+		rawStorePtr(head, ArenaOffPrevLive, desc)
+	}
+	allocArenaLiveHead = desc
+	allocLockExit(locked)
+	ret desc
+}
+
+// ArenaSetSlot records the mem.Arena wrapper table slot ID on an arena handle.
+fn ArenaSetSlot(handle:uint64, slotID:int64)
+{
+	if (!runtimeArenaAllocatorEnabled) or (handle == uint64(0))
+	{
+		ret
+	}
+	if rawLoadU64(handle, ArenaOffMagic) != ArenaDescMagic
+	{
+		ret
+	}
+	rawStore64(handle, ArenaOffSlotID, uint64(slotID))
+}
+
+// ArenaSwitchSlot switches the current thread/coroutine's active bump arena to
+// handle (0 selects the global arena) and returns the previous arena's slot ID
+// (0 for the global arena).
+fn ArenaSwitchSlot(handle:uint64) int64
+{
+	if !runtimeArenaAllocatorEnabled
+	{
+		ret 0
+	}
+	target = handle
+	if (target != uint64(0)) and (rawLoadU64(target, ArenaOffMagic) != ArenaDescMagic)
+	{
+		target = 0
+	}
+	prev = allocActiveArenaSet(target)
+	if (prev == uint64(0)) or (rawLoadU64(prev, ArenaOffMagic) != ArenaDescMagic)
+	{
+		ret 0
+	}
+	ret int64(rawLoadU64(prev, ArenaOffSlotID))
+}
+
+// ArenaHandleMark records a rewind mark inside an independent arena.
+fn ArenaHandleMark(handle:uint64) uint64
+{
+	if (!runtimeArenaAllocatorEnabled) or (handle == uint64(0))
+	{
+		ret 0
+	}
+	if rawLoadU64(handle, ArenaOffMagic) != ArenaDescMagic
+	{
+		ret 0
+	}
+	locked = allocArenaDescLockEnter(handle)
+	chunkHead = rawLoadPtr(handle, ArenaOffChunkHead)
+	cursor = rawLoadU64(handle, ArenaOffCursor)
+	end = rawLoadU64(handle, ArenaOffEnd)
+	if (chunkHead == uint64(0)) or ((end - cursor) < uint64(48))
+	{
+		allocArenaDescNewChunk(handle)
+		chunkHead = rawLoadPtr(handle, ArenaOffChunkHead)
+		cursor = rawLoadU64(handle, ArenaOffCursor)
+		end = rawLoadU64(handle, ArenaOffEnd)
+	}
+	mark = cursor
+	nextCursor = mark + 48
+	rawStore64(handle, ArenaOffCursor, nextCursor)
+	rawStore64(mark, 0, ArenaMarkMagic)
+	rawStorePtr(mark, 8, chunkHead)
+	rawStorePtr(mark, 16, nextCursor)
+	rawStorePtr(mark, 24, end)
+	rawStorePtr(mark, 32, rawLoadPtr(handle, ArenaOffDirectHead))
+	rawStorePtr(mark, 40, rawLoadPtr(handle, ArenaOffMarkHead))
+	rawStorePtr(handle, ArenaOffMarkHead, mark)
+	allocArenaDescLockExit(handle, locked)
+	ret mark
+}
+
+// ArenaHandleRewind rewinds an independent arena back to mark, moving newer
+// chunks into the arena's warm freelist without unmapping them.
+fn ArenaHandleRewind(handle:uint64, mark:uint64)
+{
+	if (!runtimeArenaAllocatorEnabled) or (handle == uint64(0)) or (mark == uint64(0))
+	{
+		ret
+	}
+	if rawLoadU64(handle, ArenaOffMagic) != ArenaDescMagic
+	{
+		ret
+	}
+	locked = allocArenaDescLockEnter(handle)
+	validMark = false
+	for m = rawLoadPtr(handle, ArenaOffMarkHead); m != uint64(0); m = rawLoadPtr(m, 40)
+	{
+		if m == mark
+		{
+			validMark = true
+			break
+		}
+	}
+	if (!validMark) or (rawLoadU64(mark, 0) != ArenaMarkMagic)
+	{
+		allocArenaDescLockExit(handle, locked)
+		ret
+	}
+	savedChunk = rawLoadPtr(mark, 8)
+	savedCursor = rawLoadPtr(mark, 16)
+	savedEnd = rawLoadPtr(mark, 24)
+	savedDirect = rawLoadPtr(mark, 32)
+	m = rawLoadPtr(handle, ArenaOffMarkHead)
+	for (m != uint64(0)) and (m != mark)
+	{
+		prev = rawLoadPtr(m, 40)
+		rawStore64(m, 0, 0)
+		m = prev
+	}
+	rawStorePtr(handle, ArenaOffMarkHead, mark)
+	releaseChunks = rawLoadPtr(handle, ArenaOffChunkHead)
+	releaseDirects = rawLoadPtr(handle, ArenaOffDirectHead)
+	rawStorePtr(handle, ArenaOffChunkHead, savedChunk)
+	rawStorePtr(handle, ArenaOffCursor, savedCursor)
+	rawStorePtr(handle, ArenaOffEnd, savedEnd)
+	rawStorePtr(handle, ArenaOffDirectHead, savedDirect)
+	warmHead = rawLoadPtr(handle, ArenaOffWarmHead)
+	c = releaseChunks
+	for (c != uint64(0)) and (c != savedChunk)
+	{
+		next = rawLoadPtr(c, 0)
+		rawStorePtr(c, 0, warmHead)
+		warmHead = c
+		c = next
+	}
+	rawStorePtr(handle, ArenaOffWarmHead, warmHead)
+	directBytes:uint64 = 0
+	d = releaseDirects
+	for (d != uint64(0)) and (d != savedDirect)
+	{
+		directBytes += rawLoadU64(d, 8)
+		d = rawLoadPtr(d, 0)
+	}
+	if directBytes > uint64(0)
+	{
+		mapped = rawLoadU64(handle, ArenaOffMappedBytes)
+		if mapped >= directBytes
+		{
+			rawStore64(handle, ArenaOffMappedBytes, mapped - directBytes)
+		}
+		else
+		{
+			rawStore64(handle, ArenaOffMappedBytes, 0)
+		}
+	}
+	allocArenaDescLockExit(handle, locked)
+	d = releaseDirects
+	for (d != uint64(0)) and (d != savedDirect)
+	{
+		next = rawLoadPtr(d, 0)
+		pages = rawLoadU64(d, 8)
+		_ = coroMemRelease(d, pages)
+		d = next
+	}
+}
+
+// ArenaHandleReset rewinds an independent arena to empty, keeping at most one
+// 4 MiB chunk warm and unmapping any extra chunks and large direct blocks.
+fn ArenaHandleReset(handle:uint64)
+{
+	if (!runtimeArenaAllocatorEnabled) or (handle == uint64(0))
+	{
+		ret
+	}
+	if rawLoadU64(handle, ArenaOffMagic) != ArenaDescMagic
+	{
+		ret
+	}
+	locked = allocArenaDescLockEnter(handle)
+	chunks = rawLoadPtr(handle, ArenaOffChunkHead)
+	warms = rawLoadPtr(handle, ArenaOffWarmHead)
+	directs = rawLoadPtr(handle, ArenaOffDirectHead)
+	rawStorePtr(handle, ArenaOffChunkHead, 0)
+	rawStorePtr(handle, ArenaOffCursor, 0)
+	rawStorePtr(handle, ArenaOffEnd, 0)
+	rawStorePtr(handle, ArenaOffDirectHead, 0)
+	rawStorePtr(handle, ArenaOffMarkHead, 0)
+	kept:uint64 = 0
+	if chunks != uint64(0)
+	{
+		kept = chunks
+		chunks = rawLoadPtr(chunks, 0)
+		rawStorePtr(kept, 0, 0)
+	}
+	else if warms != uint64(0)
+	{
+		kept = warms
+		warms = rawLoadPtr(warms, 0)
+		rawStorePtr(kept, 0, 0)
+	}
+	rawStorePtr(handle, ArenaOffWarmHead, kept)
+	if kept != uint64(0)
+	{
+		rawStore64(handle, ArenaOffMappedBytes, rawLoadU64(kept, 8))
+	}
+	else
+	{
+		rawStore64(handle, ArenaOffMappedBytes, 0)
+	}
+	allocArenaDescLockExit(handle, locked)
+	c = chunks
+	for c != uint64(0)
+	{
+		next = rawLoadPtr(c, 0)
+		_ = coroMemRelease(c, rawLoadU64(c, 8))
+		c = next
+	}
+	w = warms
+	for w != uint64(0)
+	{
+		next = rawLoadPtr(w, 0)
+		_ = coroMemRelease(w, rawLoadU64(w, 8))
+		w = next
+	}
+	d = directs
+	for d != uint64(0)
+	{
+		next = rawLoadPtr(d, 0)
+		_ = coroMemRelease(d, rawLoadU64(d, 8))
+		d = next
+	}
+}
+
+// ArenaDestroy unmaps all chunks and large direct blocks owned by handle and
+// frees the arena descriptor. If handle is currently active, switches back to
+// the global arena automatically.
+fn ArenaDestroy(handle:uint64)
+{
+	if (!runtimeArenaAllocatorEnabled) or (handle == uint64(0))
+	{
+		ret
+	}
+	if allocActiveArenaGet() == handle
+	{
+		_ = allocActiveArenaSet(0)
+	}
+	locked = allocArenaDescLockEnter(handle)
+	if rawLoadU64(handle, ArenaOffMagic) != ArenaDescMagic
+	{
+		allocArenaDescLockExit(handle, locked)
+		ret
+	}
+	rawStore64(handle, ArenaOffMagic, 0)
+	chunks = rawLoadPtr(handle, ArenaOffChunkHead)
+	warms = rawLoadPtr(handle, ArenaOffWarmHead)
+	directs = rawLoadPtr(handle, ArenaOffDirectHead)
+	rawStorePtr(handle, ArenaOffChunkHead, 0)
+	rawStorePtr(handle, ArenaOffWarmHead, 0)
+	rawStorePtr(handle, ArenaOffDirectHead, 0)
+	rawStorePtr(handle, ArenaOffCursor, 0)
+	rawStorePtr(handle, ArenaOffEnd, 0)
+	rawStorePtr(handle, ArenaOffMarkHead, 0)
+	rawStore64(handle, ArenaOffMappedBytes, 0)
+	allocArenaDescLockExit(handle, locked)
+	listLocked = false
+	if runtimeMultiThreaded
+	{
+		if allocLock == uint(0)
+		{
+			allocEnsureLock()
+		}
+		listLocked = allocLockEnter()
+	}
+	prevLive = rawLoadPtr(handle, ArenaOffPrevLive)
+	nextLive = rawLoadPtr(handle, ArenaOffNextLive)
+	if prevLive != uint64(0)
+	{
+		rawStorePtr(prevLive, ArenaOffNextLive, nextLive)
+	}
+	else if allocArenaLiveHead == handle
+	{
+		allocArenaLiveHead = nextLive
+	}
+	if nextLive != uint64(0)
+	{
+		rawStorePtr(nextLive, ArenaOffPrevLive, prevLive)
+	}
+	rawStorePtr(handle, ArenaOffPrevLive, 0)
+	rawStorePtr(handle, ArenaOffNextLive, 0)
+	allocLockExit(listLocked)
+	c = chunks
+	for c != uint64(0)
+	{
+		next = rawLoadPtr(c, 0)
+		_ = coroMemRelease(c, rawLoadU64(c, 8))
+		c = next
+	}
+	w = warms
+	for w != uint64(0)
+	{
+		next = rawLoadPtr(w, 0)
+		_ = coroMemRelease(w, rawLoadU64(w, 8))
+		w = next
+	}
+	d = directs
+	for d != uint64(0)
+	{
+		next = rawLoadPtr(d, 0)
+		_ = coroMemRelease(d, rawLoadU64(d, 8))
+		d = next
+	}
+	runtimeRawFree(handle)
+}
+
+// ArenaHandleBytesUsed returns total mapped bytes currently owned by handle.
+fn ArenaHandleBytesUsed(handle:uint64) int64
+{
+	if (!runtimeArenaAllocatorEnabled) or (handle == uint64(0))
+	{
+		ret 0
+	}
+	if rawLoadU64(handle, ArenaOffMagic) != ArenaDescMagic
+	{
+		ret 0
+	}
+	ret int64(rawLoadU64(handle, ArenaOffMappedBytes))
 }
 
 // ArenaMark records the current bump-arena high-water mark so ArenaRewind can
@@ -778,6 +1291,11 @@ fn ArenaMark() uint64
 	if !runtimeArenaAllocatorEnabled
 	{
 		ret 0
+	}
+	active = allocActiveArenaGet()
+	if active != uint64(0)
+	{
+		ret ArenaHandleMark(active)
 	}
 	locked = false
 	if runtimeMultiThreaded
@@ -812,6 +1330,12 @@ fn ArenaRewind(mark:uint64)
 {
 	if (!runtimeArenaAllocatorEnabled) or (mark == 0)
 	{
+		ret
+	}
+	active = allocActiveArenaGet()
+	if active != uint64(0)
+	{
+		ArenaHandleRewind(active, mark)
 		ret
 	}
 	locked = false
@@ -1005,6 +1529,11 @@ fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 			meh_oom()
 		}
 		aligned = (size + 15) & (~uint64(15))
+		active = allocActiveArenaGet()
+		if active != uint64(0)
+		{
+			ret allocArenaDescBump(active, aligned)
+		}
 		if aligned > AllocArenaMaxBump
 		{
 			page = uint(RuntimePageSize)
