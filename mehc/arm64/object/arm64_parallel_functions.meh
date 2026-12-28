@@ -2,6 +2,7 @@
 @inc asm/arm64
 @inc asm/arm64obj
 @inc check
+@inc mem
 @inc object/macho
 @inc strings
 @inc syntax
@@ -84,21 +85,48 @@ fn arm64ResetWorkerJobState(w:Arm64State, baseUsesCoroutines:bool, firstLabel:in
 
 fn arm64ResetWorkerFunctionState(w:Arm64State)
 {
-	w.scalarRegisters = new(map[string]string)
+	if len(w.scalarRegisters) > 0
+	{
+		w.scalarRegisters = new(map[string]string)
+	}
 	w.out = nil
-	w.locals = new(map[string]int64)
-	w.localTypes = new(map[string]check.SType)
-	w.referenceSlots = new(map[int64]check.SType)
-	w.borrowedReferenceSlots = new(map[int64]int64)
+	if len(w.locals) > 0
+	{
+		w.locals = new(map[string]int64)
+	}
+	if len(w.localTypes) > 0
+	{
+		w.localTypes = new(map[string]check.SType)
+	}
+	if len(w.referenceSlots) > 0
+	{
+		w.referenceSlots = new(map[int64]check.SType)
+	}
+	if len(w.borrowedReferenceSlots) > 0
+	{
+		w.borrowedReferenceSlots = new(map[int64]int64)
+	}
 	w.scopeCleanup = nil
 	w.functionFrame = nil
 	w.currentFunction = nil
 	w.currentSignature = nil
 	w.bufferCancellation = nil
-	w.statementScopes = new(map[uint64]Arm64LocalScope)
-	w.localDeclarations = new(map[uint64]Arm64LocalDeclaration)
-	w.iterationDeferScopes = new(map[string]Arm64LocalScope)
-	w.returnCleanupLabels = new(map[string]string)
+	if len(w.statementScopes) > 0
+	{
+		w.statementScopes = new(map[uint64]Arm64LocalScope)
+	}
+	if len(w.localDeclarations) > 0
+	{
+		w.localDeclarations = new(map[uint64]Arm64LocalDeclaration)
+	}
+	if len(w.iterationDeferScopes) > 0
+	{
+		w.iterationDeferScopes = new(map[string]Arm64LocalScope)
+	}
+	if len(w.returnCleanupLabels) > 0
+	{
+		w.returnCleanupLabels = new(map[string]string)
+	}
 	w.sizeLoop = nil
 }
 
@@ -863,7 +891,11 @@ fn arm64CloneWorkerState(s:Arm64State) Arm64State
 	w.arenaMemory = s.arenaMemory
 	w.inlineArc = s.inlineArc
 	w.inlineAtomicArc = s.inlineAtomicArc
-	w.basicRecordLayouts = s.basicRecordLayouts
+	w.basicRecordLayouts = new(map[string]Arm64BasicRecordLayout)
+	for k, v = s.basicRecordLayouts
+	{
+		w.basicRecordLayouts[k] = v
+	}
 	w.analysedScalarTypes = s.analysedScalarTypes
 	w.scalarELF = s.scalarELF
 	w.scalarELFExterns = s.scalarELFExterns
@@ -981,9 +1013,31 @@ fn arm64SourceWorkWeight(names:[]string, functions:map[string]syntax.Node) int64
 	ret weight
 }
 
-fn arm64LowerWorkerQueue(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, objects:NativeSourceObjects, sourceOrder:[]string, bySource:map[string][]string, ordinaryCalls:map[string]bool, expandableLeaves:map[string]bool, baseLabel:int64, labelStride:int64, dispatchOrder:[]int64, counterAddr:uint64, results:[]Arm64SourceJobResult)
+fn arm64LowerWorkerQueue(s:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, objects:NativeSourceObjects, sourceOrder:[]string, bySource:map[string][]string, ordinaryCalls:map[string]bool, expandableLeaves:map[string]bool, baseLabel:int64, labelStride:int64, dispatchOrder:[]int64, counterAddr:uint64, results:[]Arm64SourceJobResult, workerOutArena:mem.Arena)
 {
 	total = len(dispatchOrder)
+	if workerOutArena == nil
+	{
+		w = arm64CloneWorkerState(s)
+		for true
+		{
+			idx = int64(0)
+			unsafe
+			{
+				idx = rawAtomicAdd64(counterAddr, 1) - 1
+			}
+			if idx >= total
+			{
+				ret
+			}
+			jobIndex = dispatchOrder[idx]
+			src = sourceOrder[jobIndex]
+			firstLabel = baseLabel + ((jobIndex + 1) * labelStride)
+			results[jobIndex] = arm64LowerSourceJob(w, baseUsesCoroutines, o, objects, src, bySource[src], ordinaryCalls, expandableLeaves, firstLabel)
+		}
+	}
+	prev = mem.SwitchArena(workerOutArena)
+	jobScratch = mem.NewArena()
 	for true
 	{
 		idx = int64(0)
@@ -993,12 +1047,19 @@ fn arm64LowerWorkerQueue(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, 
 		}
 		if idx >= total
 		{
+			jobScratch.Destroy()
+			_ = mem.SwitchArena(prev)
 			ret
 		}
 		jobIndex = dispatchOrder[idx]
 		src = sourceOrder[jobIndex]
 		firstLabel = baseLabel + ((jobIndex + 1) * labelStride)
-		results[jobIndex] = arm64LowerSourceJob(w, baseUsesCoroutines, o, objects, src, bySource[src], ordinaryCalls, expandableLeaves, firstLabel)
+		_ = mem.SwitchArena(jobScratch)
+		w = arm64CloneWorkerState(s)
+		rawRes = arm64LowerSourceJob(w, baseUsesCoroutines, o, objects, src, bySource[src], ordinaryCalls, expandableLeaves, firstLabel)
+		_ = mem.SwitchArena(workerOutArena)
+		results[jobIndex] = arm64CloneJobResult(rawRes)
+		jobScratch.Reset()
 	}
 }
 
@@ -1049,9 +1110,16 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 		activeWorkers = jobCount
 	}
 	handles = make([]int64, 0, activeWorkers)
+	useArenas = mem.Active()
 	for w = 0; w < activeWorkers; w += 1
 	{
-		h = co arm64LowerWorkerQueue(arm64CloneWorkerState(s), baseUsesCoroutines, o, objects, sourceOrder, bySource, ordinaryCalls, expandableLeaves, baseLabel, labelStride, dispatchOrder, counterAddr, results)
+		wa:mem.Arena = nil
+		if useArenas
+		{
+			wa = mem.NewArena()
+			append(s.workerArenas, wa)
+		}
+		h = co arm64LowerWorkerQueue(s, baseUsesCoroutines, o, objects, sourceOrder, bySource, ordinaryCalls, expandableLeaves, baseLabel, labelStride, dispatchOrder, counterAddr, results, wa)
 		append(handles, h)
 	}
 	for h = handles
