@@ -26,6 +26,11 @@
   on both `meh-docs` and `meh` (never invoking `mehc` or `./package`).
 - Keep release acceptance and stress-test gates in `scripts/release-gate.sh`,
   never called by `./package` or `./release`.
+- Whenever a change touches `mehkfile`, `mehc/mehkfile`, `package`,
+  `scripts/release-manifest.*`, runtime/memory policies, or shared-library
+  staging, run a host packaging smoke check (`mehc package . --format tgz
+  --force` plus `scripts/check-package-smoke.sh`, and verify `./package`
+  bootstrap) before creating or moving a release tag.
 - Run `sh scripts/check-cross-targets.sh` with a freshly built `mehc` from the
   exact commit being tagged (passing `--check-docs` whenever `stdlib/` changed)
   before creating or moving a release tag, or after changing platform-specific
