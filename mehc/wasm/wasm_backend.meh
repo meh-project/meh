@@ -1,0 +1,201 @@
+@mod mehc
+@inc asm/wasm
+@inc check
+@inc os
+@inc strings
+@inc syntax
+
+// buildWasmNative compiles analysed Meh items directly into a standalone
+// WebAssembly (.wasm) binary supporting WASI Preview 1 and browser reactors.
+fn buildWasmNative(a:check.Analyzer, items:[]syntax.Node, primary:string, outPath:string, o:BuildOptions) int64
+{
+	_ = primary
+	s = new WasmState(a, items)
+
+	// 1. Register WASI Preview 1 imports (indices 0..9).
+	s.registerWasiImports()
+
+	// 2. Collect all Meh declarations, compute reachability, and register functions.
+	s.collectDeclarations()
+	s.computeReachability()
+
+	// Shadow stack starts right above static data + 64 KiB, aligned to 64 KiB page.
+	// We reserve the global index now and patch its initial value after lowering.
+	s.spGlobal = s.mod.AddGlobalI32("__stack_pointer", true, 131072)
+	s.initDoneGlobal = s.mod.AddGlobalI32("__meh_init_done", true, 0)
+
+	// 3. Register built-in Wasm/WASI bridges and all reachable Meh functions.
+	s.registerWasmBuiltins()
+	s.registerReachableFunctions()
+
+	// 4. Lower all reachable Meh function bodies.
+	for i = 0; i < len(s.reachOrder); i += 1
+	{
+		s.lowerFunctionBody(s.reachOrder[i])
+	}
+
+	// 5. Emit __meh_init (globals + @init hooks), _initialize (reactor entry),
+	//    and _start (WASI CLI entry).
+	initIdx, initFb = s.mod.AddFunc("__meh_init", new([]byte), new([]byte))
+	initCtx = new WasmFuncContext(initFb, "__meh_init", s.primaryModule)
+	// Evaluate global initialisers.
+	for i = 0; i < len(s.globalOrder); i += 1
+	{
+		gKey = s.globalOrder[i]
+		gn = s.globalNodes[gKey]
+		gAddr = s.globalAddrs[gKey]
+		gt = s.globalTypes[gKey]
+		if gn != nil and len(gn.parts) > 0
+		{
+			s.emitStoreGlobal(initCtx, gAddr, gt, gn.parts[0])
+		}
+		else if gt != nil and gt.kind == check.TK.Str
+		{
+			initFb.I32Const(gAddr)
+			initFb.I64Const(s.internString(""))
+			initFb.MemOp(wasm.OpI64Store, 3, 0)
+		}
+	}
+	// Run @init hooks.
+	for i = 0; i < len(s.initHooks); i += 1
+	{
+		hIdx, ok = s.funcIndices[s.initHooks[i]]
+		if ok
+		{
+			initFb.Call(hIdx)
+		}
+	}
+	initCtx.restoreSp(s)
+
+	// _initialize(): idempotent reactor initialiser for browser / JS hosts.
+	reactorIdx, reactorFb = s.mod.AddFunc("_initialize", new([]byte), new([]byte))
+	reactorFb.GlobalGet(s.initDoneGlobal)
+	reactorFb.Op(wasm.OpI32Eqz)
+	reactorFb.If(wasm.BlockEmpty)
+	reactorFb.I32Const(1)
+	reactorFb.GlobalSet(s.initDoneGlobal)
+	reactorFb.Call(initIdx)
+	reactorFb.End()
+	s.mod.AddExport("meh_init", wasm.ExportFunc, reactorIdx)
+
+	// WASI Preview 1 forbids exporting both _start and _initialize in the same
+	// module: commands (with main() or top-level statements) export _start,
+	// while reactors (library/browser modules) export _initialize.
+	mainKey, mainIdx, hasMain = s.lookupFunc("main", s.primaryModule)
+	isCommand = hasMain or (len(s.topLevelStmts) > 0)
+	if isCommand
+	{
+		startIdx, startFb = s.mod.AddFunc("_start", new([]byte), new([]byte))
+		startCtx = new WasmFuncContext(startFb, "_start", s.primaryModule)
+		startFb.Call(reactorIdx)
+		for i = 0; i < len(s.topLevelStmts); i += 1
+		{
+			s.lowerStmt(startCtx, s.topLevelStmts[i])
+		}
+		if hasMain
+		{
+			mainSig = s.funcSigs[mainKey]
+			startFb.Call(mainIdx)
+			if mainSig != nil and len(mainSig.results) > 0
+			{
+				rcTmp = startFb.AddLocal(wasm.ValI64)
+				startFb.LocalTee(rcTmp)
+				startFb.I64Const(0)
+				startFb.Op(wasm.OpI64Ne)
+				startFb.If(wasm.BlockEmpty)
+				startFb.LocalGet(rcTmp)
+				startFb.Call(s.fnWasiExit)
+				startFb.End()
+			}
+		}
+		startCtx.restoreSp(s)
+		s.mod.AddExport("_start", wasm.ExportFunc, startIdx)
+	}
+	else
+	{
+		s.mod.AddExport("_initialize", wasm.ExportFunc, reactorIdx)
+	}
+
+	// 6. Export linear memory, JS marshalling helpers, and public top-level functions.
+	s.mod.AddExport("memory", wasm.ExportMemory, 0)
+	s.emitJsMarshallingExports()
+	for i = 0; i < len(s.publicExports); i += 1
+	{
+		key = s.publicExports[i]
+		fIdx, ok = s.funcIndices[key]
+		if !ok
+		{
+			continue
+		}
+		exportName = key
+		dot = check.StrIndexOf(exportName, ".")
+		if dot >= 0
+		{
+			exportName = strings.Substring(exportName, dot + 1, len(exportName) - dot - 1)
+		}
+		s.mod.AddExport(exportName, wasm.ExportFunc, fIdx)
+	}
+
+	// 7. Finalise static data segment, shadow stack top, and initial memory pages.
+	s.alignStatic(16)
+	dataEnd = s.staticBase + len(s.staticData)
+	stackTop = ((dataEnd + 65536 + 65535) / 65536) * 65536
+	if stackTop < 131072
+	{
+		stackTop = 131072
+	}
+	// Patch __stack_pointer initialiser to exact stackTop.
+	s.mod.SetGlobalI32(s.spGlobal, stackTop)
+	s.mod.SetMinPages(stackTop / 65536)
+	s.mod.AddData(s.staticBase, s.staticData)
+
+	if len(s.errors) > 0
+	{
+		for i = 0; i < len(s.errors); i += 1
+		{
+			diagnosticMessage("error: wasm: " + s.errors[i])
+		}
+		ret 1
+	}
+
+	bin = s.mod.Encode()
+	if !publishBuildOutput(outPath, bin, 0o644, "", "", o)
+	{
+		ret 1
+	}
+	if o.emitShim
+	{
+		shimSrc = findWasmShimPath(o)
+		if shimSrc != ""
+		{
+			shimBytes, rerr = os.Readfile(shimSrc)
+			if rerr == nil
+			{
+				shimOut = os.PathJoin(dirOf(outPath), "meh_wasm.js")
+				_ = os.Writefile(shimOut, shimBytes)
+			}
+		}
+	}
+	ret 0
+}
+
+fn findWasmShimPath(o:BuildOptions) string
+{
+	stdlib = findStdlib(o.stdlib)
+	if stdlib != ""
+	{
+		candidate = os.PathJoin(dirOf(stdlib), "runtime/wasm/meh_wasm.js")
+		if os.Exists(candidate)
+		{
+			ret candidate
+		}
+	}
+	for p = ["runtime/wasm/meh_wasm.js", "/usr/local/meh/runtime/wasm/meh_wasm.js"]
+	{
+		if os.Exists(p)
+		{
+			ret p
+		}
+	}
+	ret ""
+}

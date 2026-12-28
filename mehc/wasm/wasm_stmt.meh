@@ -1,0 +1,984 @@
+@mod mehc
+@inc asm/wasm
+@inc check
+@inc strings
+@inc syntax
+
+// Statement lowering for the native WebAssembly backend.
+extend class WasmState
+{
+	fn lowerFunctionBody(key:string)
+	{
+		fnNode = self.funcNodes[key]
+		sig = self.funcSigs[key]
+		fb = self.funcBuilders[key]
+		if fnNode == nil or sig == nil or fb == nil
+		{
+			ret
+		}
+		curMod = self.funcModules[key]
+		ctx = new WasmFuncContext(fb, key, curMod)
+		ctx.resultTypes = sig.results
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			pname, _ = check.SplitNameType(sig.paramNames[i])
+			ctx.locals[pname] = i
+			ctx.localTypes[pname] = sig.params[i]
+			append(ctx.paramNames, pname)
+		}
+		for i = 0; i < len(fnNode.tail); i += 1
+		{
+			self.lowerStmt(ctx, fnNode.tail[i])
+		}
+		// Run defers and restore shadow stack at implicit function exit.
+		self.emitDefersFrom(ctx, 0)
+		ctx.restoreSp(self)
+		// If the function has return values and control can fall through,
+		// emit default zero values so Wasm validation always succeeds.
+		if len(ctx.resultTypes) > 0
+		{
+			for i = 0; i < len(ctx.resultTypes); i += 1
+			{
+				self.emitDefaultVal(fb, ctx.resultTypes[i])
+			}
+		}
+	}
+
+	fn emitDefaultVal(fb:wasm.FuncBuilder, t:check.SType)
+	{
+		wt = self.wasmValType(t)
+		if wt == wasm.ValF32
+		{
+			fb.F32Const(float32(0.0))
+		}
+		else if wt == wasm.ValF64
+		{
+			fb.F64Const(0.0)
+		}
+		else
+		{
+			fb.I64Const(0)
+		}
+	}
+
+	fn emitDefersFrom(ctx:WasmFuncContext, mark:int64)
+	{
+		if ctx.inDefer
+		{
+			ret
+		}
+		ctx.inDefer = true
+		for i = len(ctx.defers) - 1; i >= mark; i -= 1
+		{
+			self.lowerStmt(ctx, ctx.defers[i])
+		}
+		ctx.inDefer = false
+	}
+
+	fn lowerStmt(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		if n == nil
+		{
+			ret
+		}
+		k = n.kind
+		if k == syntax.N.Block
+		{
+			if len(n.parts) > 0
+			{
+				for i = 0; i < len(n.parts); i += 1
+				{
+					self.lowerStmt(ctx, n.parts[i])
+				}
+			}
+			else
+			{
+				for i = 0; i < len(n.tail); i += 1
+				{
+					self.lowerStmt(ctx, n.tail[i])
+				}
+			}
+			ret
+		}
+		if k == syntax.N.VarDecl
+		{
+			self.lowerVarDecl(ctx, n)
+			ret
+		}
+		if k == syntax.N.Assign
+		{
+			self.lowerAssign(ctx, n)
+			ret
+		}
+		if k == syntax.N.Compound
+		{
+			self.lowerCompound(ctx, n)
+			ret
+		}
+		if k == syntax.N.MultiAssign
+		{
+			self.lowerMultiAssign(ctx, n)
+			ret
+		}
+		if k == syntax.N.Return
+		{
+			self.lowerReturn(ctx, n)
+			ret
+		}
+		if k == syntax.N.If
+		{
+			self.lowerIf(ctx, n)
+			ret
+		}
+		if k == syntax.N.For
+		{
+			self.lowerFor(ctx, n)
+			ret
+		}
+		if k == syntax.N.MatchStmt
+		{
+			self.lowerMatchStmt(ctx, n)
+			ret
+		}
+		if k == syntax.N.Break
+		{
+			if len(ctx.loops) > 0
+			{
+				lf = ctx.loops[len(ctx.loops) - 1]
+				ctx.fb.Br(ctx.blockDepth - lf.breakDepth)
+			}
+			ret
+		}
+		if k == syntax.N.Continue
+		{
+			if len(ctx.loops) > 0
+			{
+				lf = ctx.loops[len(ctx.loops) - 1]
+				ctx.fb.Br(ctx.blockDepth - lf.continueDepth)
+			}
+			ret
+		}
+		if k == syntax.N.Defer
+		{
+			if len(n.parts) > 0
+			{
+				append(ctx.defers, n.parts[0])
+			}
+			else if len(n.tail) > 0
+			{
+				blk = new syntax.Node(syntax.N.Block)
+				blk.tail = n.tail
+				append(ctx.defers, blk)
+			}
+			ret
+		}
+		// Expression statement: evaluate and drop any results.
+		self.lowerExprStmt(ctx, n)
+	}
+
+	fn lowerExprStmt(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		if n.kind == syntax.N.ExprStmt and len(n.parts) > 0
+		{
+			n = n.parts[0]
+		}
+		if n.kind == syntax.N.Call
+		{
+			if self.lowerBuiltinVoidCall(ctx, n)
+			{
+				ret
+			}
+			if self.lowerRawIntrinsic(ctx, n)
+			{
+				// Raw store/mem intrinsics push 0 values; raw load pushes 1.
+				if strings.HasPrefix(n.text, "rawLoad") or strings.HasPrefix(n.text, "rawAtomicLoad") or strings.HasPrefix(n.text, "rawAtomicAdd") or strings.HasPrefix(n.text, "rawAtomicCas") or n.text == "rawAlloc" or n.text == "rawRealloc" or n.text == "rawWrap" or n.text == "rawUnwrap" or n.text == "rawAddress"
+				{
+					ctx.fb.Drop()
+				}
+				ret
+			}
+			resCount = self.lowerCallValues(ctx, n)
+			for i = 0; i < resCount; i += 1
+			{
+				ctx.fb.Drop()
+			}
+			ret
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			resCount = self.lowerMemberCallValues(ctx, n)
+			for i = 0; i < resCount; i += 1
+			{
+				ctx.fb.Drop()
+			}
+			ret
+		}
+		t = self.inferType(ctx, n)
+		if t != nil and t.kind != check.TK.Void
+		{
+			self.lowerExpr(ctx, n)
+			ctx.fb.Drop()
+		}
+	}
+
+	fn lowerVarDecl(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		if n.boundGlobal != ""
+		{
+			gKey, gAddr, ok = self.lookupGlobal(n.boundGlobal, ctx.curModule)
+			if ok
+			{
+				gt = self.globalTypes[gKey]
+				if len(n.parts) > 0
+				{
+					self.emitStoreGlobal(ctx, gAddr, gt, n.parts[0])
+				}
+				ret
+			}
+		}
+		varType:check.SType = nil
+		if len(n.extra) > 0 and n.extra[0].text != ""
+		{
+			varType = self.resolveType(n.extra[0].text)
+		}
+		else if n.text2 != "" and n.text2 != "global"
+		{
+			varType = self.resolveType(n.text2)
+		}
+		if (varType == nil or varType.kind == check.TK.Invalid) and len(n.parts) > 0
+		{
+			varType = self.inferType(ctx, n.parts[0])
+		}
+		if varType == nil or varType.kind == check.TK.Invalid
+		{
+			varType = new check.SType(check.TK.Int, 64, "")
+		}
+		slot = ctx.ensureLocal(n.text, varType, self)
+		if len(n.parts) > 0
+		{
+			self.lowerExprAs(ctx, n.parts[0], self.wasmValType(varType))
+			ctx.fb.LocalSet(slot)
+		}
+		else
+		{
+			if varType.kind == check.TK.Str
+			{
+				ctx.fb.I64Const(self.internString(""))
+				ctx.fb.LocalSet(slot)
+			}
+			else if varType.kind == check.TK.Struct
+			{
+				lay = self.structLayout(varType.name)
+				if lay != nil and !lay.isClass
+				{
+					ctx.allocStack(lay.size, self)
+					ctx.fb.LocalTee(slot)
+					ctx.fb.Op(wasm.OpI32WrapI64)
+					ctx.fb.I32Const(0)
+					ctx.fb.I32Const(lay.size)
+					ctx.fb.MemoryFill()
+				}
+				else
+				{
+					self.emitDefaultVal(ctx.fb, varType)
+					ctx.fb.LocalSet(slot)
+				}
+			}
+			else
+			{
+				self.emitDefaultVal(ctx.fb, varType)
+				ctx.fb.LocalSet(slot)
+			}
+		}
+	}
+
+	fn lowerAssign(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		if len(n.parts) < 2
+		{
+			ret
+		}
+		lhs = n.parts[0]
+		rhs = n.parts[1]
+		if lhs.kind == syntax.N.Name
+		{
+			if lhs.text == "_"
+			{
+				self.lowerExprStmt(ctx, rhs)
+				ret
+			}
+			if lhs.boundGlobal != ""
+			{
+				gKey, gAddr, ok = self.lookupGlobal(lhs.boundGlobal, ctx.curModule)
+				if ok
+				{
+					gt = self.globalTypes[gKey]
+					self.emitStoreGlobal(ctx, gAddr, gt, rhs)
+					ret
+				}
+			}
+			slot, exists = ctx.locals[lhs.text]
+			if exists
+			{
+				lt = ctx.localTypes[lhs.text]
+				self.lowerExprAs(ctx, rhs, self.wasmValType(lt))
+				ctx.fb.LocalSet(slot)
+				ret
+			}
+			gKey, gAddr, gOk = self.lookupGlobal(lhs.text, ctx.curModule)
+			if gOk
+			{
+				gt = self.globalTypes[gKey]
+				self.emitStoreGlobal(ctx, gAddr, gt, rhs)
+				ret
+			}
+			// Implicit local declaration (short assignment x = expr).
+			t = self.inferType(ctx, rhs)
+			slot = ctx.ensureLocal(lhs.text, t, self)
+			self.lowerExprAs(ctx, rhs, self.wasmValType(t))
+			ctx.fb.LocalSet(slot)
+			ret
+		}
+		if lhs.kind == syntax.N.Member and len(lhs.parts) > 0
+		{
+			objType = self.inferType(ctx, lhs.parts[0])
+			lay = self.structLayout(objType.name)
+			if lay != nil
+			{
+				off, hasOff = lay.fieldOffsets[lhs.text]
+				if hasOff
+				{
+					ft = lay.fieldTypes[lhs.text]
+					self.lowerExprAs(ctx, lhs.parts[0], wasm.ValI64)
+					ctx.fb.Op(wasm.OpI32WrapI64)
+					self.lowerExprAs(ctx, rhs, self.wasmValType(ft))
+					self.emitStoreTyped(ctx.fb, ft, uint64(off))
+					ret
+				}
+			}
+			ret
+		}
+		if lhs.kind == syntax.N.Index and len(lhs.parts) >= 2
+		{
+			self.lowerIndexAssign(ctx, lhs, rhs)
+			ret
+		}
+	}
+
+	fn emitStoreGlobal(ctx:WasmFuncContext, addr:int64, t:check.SType, rhs:syntax.Node)
+	{
+		ctx.fb.I32Const(addr)
+		self.lowerExprAs(ctx, rhs, self.wasmValType(t))
+		self.emitStoreTyped(ctx.fb, t, 0)
+	}
+
+	fn emitStoreTyped(fb:wasm.FuncBuilder, t:check.SType, offset:uint64)
+	{
+		wt = self.wasmValType(t)
+		if wt == wasm.ValF32
+		{
+			fb.MemOp(wasm.OpF32Store, 2, offset)
+		}
+		else if wt == wasm.ValF64
+		{
+			fb.MemOp(wasm.OpF64Store, 3, offset)
+		}
+		else
+		{
+			fb.MemOp(wasm.OpI64Store, 3, offset)
+		}
+	}
+
+	fn emitLoadTyped(fb:wasm.FuncBuilder, t:check.SType, offset:uint64)
+	{
+		wt = self.wasmValType(t)
+		if wt == wasm.ValF32
+		{
+			fb.MemOp(wasm.OpF32Load, 2, offset)
+		}
+		else if wt == wasm.ValF64
+		{
+			fb.MemOp(wasm.OpF64Load, 3, offset)
+		}
+		else
+		{
+			fb.MemOp(wasm.OpI64Load, 3, offset)
+		}
+	}
+
+	fn lowerIndexAssign(ctx:WasmFuncContext, lhs:syntax.Node, rhs:syntax.Node)
+	{
+		fb = ctx.fb
+		collType = self.inferType(ctx, lhs.parts[0])
+		if collType.kind == check.TK.List
+		{
+			elemType = self.listElemType(collType)
+			isBytes = (elemType.kind == check.TK.UInt) and (elemType.width == 8)
+			listPtr = ctx.addTemp(wasm.ValI64)
+			idxTmp = ctx.addTemp(wasm.ValI64)
+			self.lowerExprAs(ctx, lhs.parts[0], wasm.ValI64)
+			fb.LocalSet(listPtr)
+			self.lowerExprAs(ctx, lhs.parts[1], wasm.ValI64)
+			fb.LocalSet(idxTmp)
+			// itemsPtr = rawLoadPtr(listPtr, 24)
+			fb.LocalGet(listPtr)
+			fb.Op(wasm.OpI32WrapI64)
+			fb.MemOp(wasm.OpI64Load, 3, 24)
+			fb.LocalGet(idxTmp)
+			if !isBytes
+			{
+				fb.I64Const(8)
+				fb.Op(wasm.OpI64Mul)
+			}
+			fb.Op(wasm.OpI64Add)
+			fb.Op(wasm.OpI32WrapI64)
+			self.lowerExprAs(ctx, rhs, self.wasmValType(elemType))
+			if isBytes
+			{
+				fb.MemOp(wasm.OpI64Store8, 0, 0)
+			}
+			else
+			{
+				self.emitStoreTyped(fb, elemType, 0)
+			}
+			ret
+		}
+		if collType.kind == check.TK.Map
+		{
+			_, setIdx, ok = self.lookupFunc("mapSet", "runtime")
+			if ok
+			{
+				keyType = self.resolveType(check.MapKeyType(collType))
+				valType = self.resolveType(check.MapValueType(collType))
+				keySlot = ctx.addTemp(wasm.ValI64)
+				valSlot = ctx.addTemp(wasm.ValI64)
+				ctx.allocStack(16, self)
+				fb.LocalTee(keySlot)
+				fb.I64Const(8)
+				fb.Op(wasm.OpI64Add)
+				fb.LocalSet(valSlot)
+
+				// Store key at keySlot
+				fb.LocalGet(keySlot)
+				fb.Op(wasm.OpI32WrapI64)
+				self.lowerExprAs(ctx, lhs.parts[1], self.wasmValType(keyType))
+				self.emitStoreTyped(fb, keyType, 0)
+
+				// Store val at valSlot
+				fb.LocalGet(valSlot)
+				fb.Op(wasm.OpI32WrapI64)
+				self.lowerExprAs(ctx, rhs, self.wasmValType(valType))
+				self.emitStoreTyped(fb, valType, 0)
+
+				// mapSet(map, keySlot, valSlot)
+				self.lowerExprAs(ctx, lhs.parts[0], wasm.ValI64)
+				fb.LocalGet(keySlot)
+				fb.LocalGet(valSlot)
+				fb.Call(setIdx)
+			}
+			ret
+		}
+	}
+
+	fn lowerCompound(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		if len(n.parts) < 2
+		{
+			ret
+		}
+		// Desugar `lhs op= rhs` into `lhs = lhs op rhs`.
+		op = n.text
+		if strings.HasSuffix(op, "=")
+		{
+			op = strings.Substring(op, 0, len(op) - 1)
+		}
+		bin = new syntax.Node(syntax.N.Binary)
+		bin.text = op
+		append(bin.parts, n.parts[0])
+		append(bin.parts, n.parts[1])
+		assign = new syntax.Node(syntax.N.Assign)
+		append(assign.parts, n.parts[0])
+		append(assign.parts, bin)
+		self.lowerAssign(ctx, assign)
+	}
+
+	fn lowerMultiAssign(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		// Multi-assign: n.extra = targets, n.parts[0] = RHS expression (call or map index).
+		if len(n.parts) == 0 or len(n.extra) == 0
+		{
+			ret
+		}
+		rhs = n.parts[0]
+		fb = ctx.fb
+		// Special case: v, ok = m[k]
+		if rhs.kind == syntax.N.Index and len(rhs.parts) >= 2
+		{
+			collType = self.inferType(ctx, rhs.parts[0])
+			if collType.kind == check.TK.Map
+			{
+				_, getIdx, ok = self.lookupFunc("mapGet", "runtime")
+				if ok
+				{
+					keyType = self.resolveType(check.MapKeyType(collType))
+					valType = self.resolveType(check.MapValueType(collType))
+					keySlot = ctx.addTemp(wasm.ValI64)
+					outSlot = ctx.addTemp(wasm.ValI64)
+					ctx.allocStack(16, self)
+					fb.LocalTee(keySlot)
+					fb.I64Const(8)
+					fb.Op(wasm.OpI64Add)
+					fb.LocalSet(outSlot)
+
+					fb.LocalGet(keySlot)
+					fb.Op(wasm.OpI32WrapI64)
+					self.lowerExprAs(ctx, rhs.parts[1], self.wasmValType(keyType))
+					self.emitStoreTyped(fb, keyType, 0)
+
+					fb.LocalGet(outSlot)
+					fb.Op(wasm.OpI32WrapI64)
+					fb.I64Const(0)
+					fb.MemOp(wasm.OpI64Store, 3, 0)
+
+					self.lowerExprAs(ctx, rhs.parts[0], wasm.ValI64)
+					fb.LocalGet(keySlot)
+					fb.LocalGet(outSlot)
+					fb.Call(getIdx)
+					foundTmp = ctx.addTemp(wasm.ValI64)
+					fb.LocalSet(foundTmp)
+
+					if n.extra[0].text != "_"
+					{
+						vSlot = ctx.ensureLocal(n.extra[0].text, valType, self)
+						fb.LocalGet(outSlot)
+						fb.Op(wasm.OpI32WrapI64)
+						self.emitLoadTyped(fb, valType, 0)
+						fb.LocalSet(vSlot)
+					}
+					if len(n.extra) > 1 and n.extra[1].text != "_"
+					{
+						okSlot = ctx.ensureLocal(n.extra[1].text, check.MakeType(check.TK.Bool), self)
+						fb.LocalGet(foundTmp)
+						fb.LocalSet(okSlot)
+					}
+				}
+				ret
+			}
+		}
+		// General multi-return call: Wasm pushes [r0, r1, ..., rN-1], so pop in reverse!
+		resTypes = self.callResultTypes(ctx, rhs)
+		resCount:int64 = 0
+		if rhs.kind == syntax.N.Call
+		{
+			resCount = self.lowerCallValues(ctx, rhs)
+		}
+		else if rhs.kind == syntax.N.MemberCall
+		{
+			resCount = self.lowerMemberCallValues(ctx, rhs)
+		}
+		else
+		{
+			self.lowerExpr(ctx, rhs)
+			resCount = 1
+		}
+		// Pop from top of stack in reverse order into targets.
+		for i = resCount - 1; i >= 0; i -= 1
+		{
+			if i >= len(n.extra) or n.extra[i].text == "_"
+			{
+				fb.Drop()
+				continue
+			}
+			rt = new check.SType(check.TK.Int, 64, "")
+			if i < len(resTypes) and resTypes[i] != nil
+			{
+				rt = resTypes[i]
+			}
+			slot = ctx.ensureLocal(n.extra[i].text, rt, self)
+			fb.LocalSet(slot)
+		}
+	}
+
+	fn lowerReturn(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		fb = ctx.fb
+		// Evaluate return values into temps BEFORE running defers / restoring SP.
+		temps = new([]int64)
+		for i = 0; i < len(n.parts); i += 1
+		{
+			rt:check.SType = nil
+			if i < len(ctx.resultTypes)
+			{
+				rt = ctx.resultTypes[i]
+			}
+			wt = self.wasmValType(rt)
+			tmp = ctx.addTemp(wt)
+			self.lowerExprAs(ctx, n.parts[i], wt)
+			fb.LocalSet(tmp)
+			append(temps, tmp)
+		}
+		self.emitDefersFrom(ctx, 0)
+		ctx.restoreSp(self)
+		for i = 0; i < len(temps); i += 1
+		{
+			fb.LocalGet(temps[i])
+		}
+		fb.Return()
+	}
+
+	fn lowerIf(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		fb = ctx.fb
+		if len(n.parts) == 0
+		{
+			ret
+		}
+		self.lowerCond(ctx, n.parts[0])
+		fb.If(wasm.BlockEmpty)
+		ctx.blockDepth += 1
+		for i = 0; i < len(n.extra); i += 1
+		{
+			self.lowerStmt(ctx, n.extra[i])
+		}
+		if len(n.more) > 0
+		{
+			fb.Else()
+			for i = 0; i < len(n.more); i += 1
+			{
+				self.lowerStmt(ctx, n.more[i])
+			}
+		}
+		fb.End()
+		ctx.blockDepth -= 1
+	}
+
+	fn lowerCond(ctx:WasmFuncContext, cond:syntax.Node)
+	{
+		self.lowerExprAs(ctx, cond, wasm.ValI64)
+		ctx.fb.I64Const(0)
+		ctx.fb.Op(wasm.OpI64Ne)
+	}
+
+	fn lowerFor(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		fb = ctx.fb
+		// Range loop form 1: `for x = coll` (parts[0]=VarDecl with coll in parts[0], extra=[], more=[]).
+		if len(n.parts) == 1 and len(n.extra) == 0 and len(n.more) == 0
+		{
+			initNode = n.parts[0]
+			if initNode != nil and initNode.kind == syntax.N.VarDecl and len(initNode.parts) == 1 and len(initNode.extra) == 0
+			{
+				self.lowerRangeFor(ctx, n, [initNode.text], initNode.parts[0])
+				ret
+			}
+		}
+		// Range loop form 2: `for i, x = coll` (parts[0]=MultiAssign with names in extra, extra[0]=coll, more=[]).
+		if len(n.parts) == 1 and len(n.extra) == 1 and len(n.more) == 0
+		{
+			initNode = n.parts[0]
+			if initNode != nil and initNode.kind == syntax.N.MultiAssign and len(initNode.parts) == 0
+			{
+				vnames = new([]string)
+				for i = 0; i < len(initNode.extra); i += 1
+				{
+					append(vnames, initNode.extra[i].text)
+				}
+				self.lowerRangeFor(ctx, n, vnames, n.extra[0])
+				ret
+			}
+		}
+		// General loop: init in n.parts[0], cond in n.extra[0], post in n.more[0], body in n.tail.
+		if len(n.parts) > 0 and n.parts[0] != nil
+		{
+			self.lowerStmt(ctx, n.parts[0])
+		}
+		fb.Block(wasm.BlockEmpty)
+		ctx.blockDepth += 1
+		breakDepth = ctx.blockDepth
+		fb.Loop(wasm.BlockEmpty)
+		ctx.blockDepth += 1
+		loopTopDepth = ctx.blockDepth
+		if len(n.extra) > 0 and n.extra[0] != nil
+		{
+			self.lowerCond(ctx, n.extra[0])
+			fb.Op(wasm.OpI32Eqz)
+			fb.BrIf(ctx.blockDepth - breakDepth)
+		}
+		if len(n.more) > 0 and n.more[0] != nil
+		{
+			fb.Block(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			contDepth = ctx.blockDepth
+			append(ctx.loops, new WasmLoopFrame(breakDepth, contDepth, len(ctx.defers)))
+			for i = 0; i < len(n.tail); i += 1
+			{
+				self.lowerStmt(ctx, n.tail[i])
+			}
+			truncate(ctx.loops, len(ctx.loops) - 1)
+			fb.End()
+			ctx.blockDepth -= 1
+			self.lowerStmt(ctx, n.more[0])
+		}
+		else
+		{
+			append(ctx.loops, new WasmLoopFrame(breakDepth, loopTopDepth, len(ctx.defers)))
+			for i = 0; i < len(n.tail); i += 1
+			{
+				self.lowerStmt(ctx, n.tail[i])
+			}
+			truncate(ctx.loops, len(ctx.loops) - 1)
+		}
+		fb.Br(ctx.blockDepth - loopTopDepth)
+		fb.End()
+		ctx.blockDepth -= 1
+		fb.End()
+		ctx.blockDepth -= 1
+	}
+
+	fn lowerRangeFor(ctx:WasmFuncContext, n:syntax.Node, varNames:[]string, collExpr:syntax.Node)
+	{
+		fb = ctx.fb
+		collType = self.inferType(ctx, collExpr)
+		collTmp = ctx.addTemp(wasm.ValI64)
+		self.lowerExprAs(ctx, collExpr, wasm.ValI64)
+		fb.LocalSet(collTmp)
+
+		if collType.kind == check.TK.List or collType.kind == check.TK.Str
+		{
+			idxTmp = ctx.addTemp(wasm.ValI64)
+			lenTmp = ctx.addTemp(wasm.ValI64)
+			fb.I64Const(0)
+			fb.LocalSet(idxTmp)
+			// Length: list@8, string@24
+			fb.LocalGet(collTmp)
+			fb.Op(wasm.OpI64Eqz)
+			fb.If(wasm.ValI64)
+			fb.I64Const(0)
+			fb.Else()
+			fb.LocalGet(collTmp)
+			fb.Op(wasm.OpI32WrapI64)
+			if collType.kind == check.TK.Str
+			{
+				fb.MemOp(wasm.OpI64Load, 3, 24)
+			}
+			else
+			{
+				fb.MemOp(wasm.OpI64Load, 3, 8)
+			}
+			fb.End()
+			fb.LocalSet(lenTmp)
+
+			elemType = new check.SType(check.TK.UInt, 8, "")
+			isBytes = true
+			if collType.kind == check.TK.List
+			{
+				elemType = self.listElemType(collType)
+				isBytes = (elemType.kind == check.TK.UInt) and (elemType.width == 8)
+			}
+
+			fb.Block(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			breakDepth = ctx.blockDepth
+			fb.Loop(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			loopTop = ctx.blockDepth
+
+			fb.LocalGet(idxTmp)
+			fb.LocalGet(lenTmp)
+			fb.Op(wasm.OpI64GeS)
+			fb.BrIf(ctx.blockDepth - breakDepth)
+
+			// Bind loop variables.
+			idxVar = ""
+			valVar = ""
+			if len(varNames) == 1
+			{
+				valVar = varNames[0]
+			}
+			else if len(varNames) >= 2
+			{
+				idxVar = varNames[0]
+				valVar = varNames[1]
+			}
+			if idxVar != "" and idxVar != "_"
+			{
+				iSlot = ctx.ensureLocal(idxVar, new check.SType(check.TK.Int, 64, ""), self)
+				fb.LocalGet(idxTmp)
+				fb.LocalSet(iSlot)
+			}
+			if valVar != "" and valVar != "_"
+			{
+				vSlot = ctx.ensureLocal(valVar, elemType, self)
+				// data pointer: string@8, list@24
+				fb.LocalGet(collTmp)
+				fb.Op(wasm.OpI32WrapI64)
+				if collType.kind == check.TK.Str
+				{
+					fb.MemOp(wasm.OpI64Load, 3, 8)
+				}
+				else
+				{
+					fb.MemOp(wasm.OpI64Load, 3, 24)
+				}
+				fb.LocalGet(idxTmp)
+				if !isBytes
+				{
+					fb.I64Const(8)
+					fb.Op(wasm.OpI64Mul)
+				}
+				fb.Op(wasm.OpI64Add)
+				fb.Op(wasm.OpI32WrapI64)
+				if isBytes
+				{
+					fb.MemOp(wasm.OpI64Load8U, 0, 0)
+				}
+				else
+				{
+					self.emitLoadTyped(fb, elemType, 0)
+				}
+				fb.LocalSet(vSlot)
+			}
+
+			fb.Block(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			contDepth = ctx.blockDepth
+			append(ctx.loops, new WasmLoopFrame(breakDepth, contDepth, len(ctx.defers)))
+			for i = 0; i < len(n.tail); i += 1
+			{
+				self.lowerStmt(ctx, n.tail[i])
+			}
+			truncate(ctx.loops, len(ctx.loops) - 1)
+			fb.End()
+			ctx.blockDepth -= 1
+
+			fb.LocalGet(idxTmp)
+			fb.I64Const(1)
+			fb.Op(wasm.OpI64Add)
+			fb.LocalSet(idxTmp)
+			fb.Br(ctx.blockDepth - loopTop)
+			fb.End()
+			ctx.blockDepth -= 1
+			fb.End()
+			ctx.blockDepth -= 1
+			ret
+		}
+		if collType.kind == check.TK.Map
+		{
+			_, iterIdx, ok = self.lookupFunc("mapIter", "runtime")
+			if !ok
+			{
+				ret
+			}
+			keyType = self.resolveType(check.MapKeyType(collType))
+			valType = self.resolveType(check.MapValueType(collType))
+			buf = ctx.addTemp(wasm.ValI64)
+			ctx.allocStack(24, self)
+			fb.LocalTee(buf)
+			fb.Op(wasm.OpI32WrapI64)
+			fb.I64Const(0)
+			fb.MemOp(wasm.OpI64Store, 3, 0)
+
+			fb.Block(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			breakDepth = ctx.blockDepth
+			fb.Loop(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			loopTop = ctx.blockDepth
+
+			fb.LocalGet(collTmp)
+			fb.LocalGet(buf)
+			fb.LocalGet(buf)
+			fb.I64Const(8)
+			fb.Op(wasm.OpI64Add)
+			fb.LocalGet(buf)
+			fb.I64Const(16)
+			fb.Op(wasm.OpI64Add)
+			fb.Call(iterIdx)
+			fb.Op(wasm.OpI64Eqz)
+			fb.BrIf(ctx.blockDepth - breakDepth)
+
+			if len(varNames) >= 1 and varNames[0] != "_"
+			{
+				kSlot = ctx.ensureLocal(varNames[0], keyType, self)
+				fb.LocalGet(buf)
+				fb.Op(wasm.OpI32WrapI64)
+				self.emitLoadTyped(fb, keyType, 8)
+				fb.LocalSet(kSlot)
+			}
+			if len(varNames) >= 2 and varNames[1] != "_"
+			{
+				vSlot = ctx.ensureLocal(varNames[1], valType, self)
+				fb.LocalGet(buf)
+				fb.Op(wasm.OpI32WrapI64)
+				self.emitLoadTyped(fb, valType, 16)
+				fb.LocalSet(vSlot)
+			}
+
+			append(ctx.loops, new WasmLoopFrame(breakDepth, loopTop, len(ctx.defers)))
+			for i = 0; i < len(n.tail); i += 1
+			{
+				self.lowerStmt(ctx, n.tail[i])
+			}
+			truncate(ctx.loops, len(ctx.loops) - 1)
+			fb.Br(ctx.blockDepth - loopTop)
+			fb.End()
+			ctx.blockDepth -= 1
+			fb.End()
+			ctx.blockDepth -= 1
+			ret
+		}
+	}
+
+	fn lowerMatchStmt(ctx:WasmFuncContext, n:syntax.Node)
+	{
+		if len(n.parts) == 0
+		{
+			ret
+		}
+		fb = ctx.fb
+		subjType = self.inferType(ctx, n.parts[0])
+		subjSlot = ctx.addTemp(self.wasmValType(subjType))
+		self.lowerExprAs(ctx, n.parts[0], self.wasmValType(subjType))
+		fb.LocalSet(subjSlot)
+
+		// Wrap entire match in a block so matching arms branch to the end.
+		fb.Block(wasm.BlockEmpty)
+		ctx.blockDepth += 1
+		doneDepth = ctx.blockDepth
+		for i = 0; i < len(n.extra); i += 1
+		{
+			arm = n.extra[i]
+			if arm.text == "default" or len(arm.parts) == 0
+			{
+				for j = 0; j < len(arm.tail); j += 1
+				{
+					self.lowerStmt(ctx, arm.tail[j])
+				}
+				fb.Br(ctx.blockDepth - doneDepth)
+				continue
+			}
+			// Test if subject equals any pattern in arm.parts.
+			for p = 0; p < len(arm.parts); p += 1
+			{
+				fb.LocalGet(subjSlot)
+				self.lowerExprAs(ctx, arm.parts[p], self.wasmValType(subjType))
+				self.emitEqual(fb, subjType)
+				if p > 0
+				{
+					fb.Op(wasm.OpI32Or)
+				}
+			}
+			fb.If(wasm.BlockEmpty)
+			ctx.blockDepth += 1
+			for j = 0; j < len(arm.tail); j += 1
+			{
+				self.lowerStmt(ctx, arm.tail[j])
+			}
+			fb.Br(ctx.blockDepth - doneDepth)
+			fb.End()
+			ctx.blockDepth -= 1
+		}
+		fb.End()
+		ctx.blockDepth -= 1
+	}
+}

@@ -1,0 +1,518 @@
+@mod mehc
+@inc asm/wasm
+@inc check
+@inc compiler
+@inc strings
+@inc syntax
+
+// WasmLoopFrame tracks nested Wasm block depths for break/continue lowering.
+class WasmLoopFrame
+{
+	breakDepth:int64
+	continueDepth:int64
+	deferMark:int64
+
+	fn init(breakDepth:int64, continueDepth:int64, deferMark:int64)
+	{
+		self.breakDepth = breakDepth
+		self.continueDepth = continueDepth
+		self.deferMark = deferMark
+	}
+}
+
+// WasmFuncContext holds per-function lowering state.
+class WasmFuncContext
+{
+	fb:wasm.FuncBuilder
+	funcKey:string
+	curModule:string
+	locals:map[string]int64
+	localTypes:map[string]check.SType
+	paramNames:[]string
+	resultTypes:[]check.SType
+	loops:[]WasmLoopFrame
+	defers:[]syntax.Node
+	blockDepth:int64
+	spSavedLocal:int64
+	hasFrameAlloc:bool
+	inDefer:bool
+
+	fn init(fb:wasm.FuncBuilder, funcKey:string, curModule:string)
+	{
+		self.fb = fb
+		self.funcKey = funcKey
+		self.curModule = curModule
+		self.locals = new(map[string]int64)
+		self.localTypes = new(map[string]check.SType)
+		self.paramNames = new([]string)
+		self.resultTypes = new([]check.SType)
+		self.loops = new([]WasmLoopFrame)
+		self.defers = new([]syntax.Node)
+		self.blockDepth = 0
+		self.spSavedLocal = -1
+		self.hasFrameAlloc = false
+		self.inDefer = false
+	}
+
+	fn addTemp(valType:byte) int64
+	{
+		ret self.fb.AddLocal(valType)
+	}
+
+	fn ensureLocal(name:string, t:check.SType, s:WasmState) int64
+	{
+		wantWt = s.wasmValType(t)
+		existing, ok = self.locals[name]
+		if ok
+		{
+			oldType = self.localTypes[name]
+			if oldType != nil and s.wasmValType(oldType) == wantWt
+			{
+				ret existing
+			}
+		}
+		idx = self.fb.AddLocal(wantWt)
+		self.locals[name] = idx
+		self.localTypes[name] = t
+		ret idx
+	}
+
+	fn ensureSpSaved(s:WasmState)
+	{
+		if self.hasFrameAlloc
+		{
+			ret
+		}
+		self.hasFrameAlloc = true
+		self.spSavedLocal = self.fb.AddLocal(wasm.ValI32)
+		self.fb.GlobalGet(s.spGlobal)
+		self.fb.LocalSet(self.spSavedLocal)
+	}
+
+	// allocStack reserves n bytes (16-byte aligned) on the descending shadow
+	// stack and pushes the resulting 64-bit address onto the Wasm stack.
+	fn allocStack(n:int64, s:WasmState)
+	{
+		self.ensureSpSaved(s)
+		aligned = (n + 15) & (~int64(15))
+		if aligned < 16
+		{
+			aligned = 16
+		}
+		self.fb.GlobalGet(s.spGlobal)
+		self.fb.I32Const(aligned)
+		self.fb.Op(wasm.OpI32Sub)
+		self.fb.GlobalSet(s.spGlobal)
+		self.fb.GlobalGet(s.spGlobal)
+		self.fb.Op(wasm.OpI64ExtendI32U)
+	}
+
+	fn restoreSp(s:WasmState)
+	{
+		if self.hasFrameAlloc and self.spSavedLocal >= 0
+		{
+			self.fb.LocalGet(self.spSavedLocal)
+			self.fb.GlobalSet(s.spGlobal)
+		}
+	}
+}
+
+// WasmStructLayout holds byte offsets and size for a Meh struct or class.
+class WasmStructLayout
+{
+	name:string
+	isClass:bool
+	size:int64
+	fieldOffsets:map[string]int64
+	fieldTypes:map[string]check.SType
+	fieldOrder:[]string
+
+	fn init(name:string, isClass:bool)
+	{
+		self.name = name
+		self.isClass = isClass
+		self.size = 0
+		self.fieldOffsets = new(map[string]int64)
+		self.fieldTypes = new(map[string]check.SType)
+		self.fieldOrder = new([]string)
+	}
+}
+
+// WasmState holds whole-module state for native WebAssembly code generation.
+class WasmState
+{
+	mod:wasm.Module
+	a:check.Analyzer
+	items:[]syntax.Node
+	folder:compiler.LibraryContract
+	primaryModule:string
+	// Function registry: canonical key -> Wasm function index.
+	funcIndices:map[string]int64
+	funcNodes:map[string]syntax.Node
+	funcSigs:map[string]check.FnSig
+	funcModules:map[string]string
+	funcBuilders:map[string]wasm.FuncBuilder
+	reachable:map[string]bool
+	reachOrder:[]string
+	// Indirect function table slots (fnKey -> 1-based table slot).
+	tableSlots:map[string]int64
+	// Globals in linear memory (globalKey -> byte address).
+	globalAddrs:map[string]int64
+	globalTypes:map[string]check.SType
+	globalNodes:map[string]syntax.Node
+	globalOrder:[]string
+	// Constants & enums.
+	constNodes:map[string]syntax.Node
+	constTypes:map[string]check.SType
+	enums:map[string]map[string]int64
+	// Struct/class layouts.
+	layouts:map[string]WasmStructLayout
+	// Static data segment starting at 0x1000.
+	staticBase:int64
+	staticData:[]byte
+	stringAddrs:map[string]int64
+	vtableAddrs:map[string]int64
+	// Wasm globals.
+	spGlobal:int64
+	initDoneGlobal:int64
+	// WASI & helper function indices.
+	wasiFdRead:int64
+	wasiFdWrite:int64
+	wasiFdClose:int64
+	wasiProcExit:int64
+	wasiClockTimeGet:int64
+	wasiRandomGet:int64
+	wasiArgsSizesGet:int64
+	wasiArgsGet:int64
+	wasiEnvironSizesGet:int64
+	wasiEnvironGet:int64
+	fnMemGrow:int64
+	fnWasiRead:int64
+	fnWasiWrite:int64
+	fnWasiClose:int64
+	fnWasiExit:int64
+	fnWasiClock:int64
+	fnWasiRandom:int64
+	fnTrap:int64
+	// Init hooks and public exports.
+	initHooks:[]string
+	publicExports:[]string
+	topLevelStmts:[]syntax.Node
+	// Lambdas generated during lowering.
+	lambdaCount:int64
+	pendingLambdas:[]syntax.Node
+	pendingLambdaKeys:[]string
+	pendingLambdaModules:[]string
+	pendingLambdaEnvLayouts:[]WasmStructLayout
+	// Errors.
+	errors:[]string
+
+	fn init(a:check.Analyzer, items:[]syntax.Node)
+	{
+		self.mod = new wasm.Module
+		self.a = a
+		self.items = items
+		self.primaryModule = a.primaryModule()
+		if self.primaryModule == ""
+		{
+			self.primaryModule = "main"
+		}
+		self.funcIndices = new(map[string]int64)
+		self.funcNodes = new(map[string]syntax.Node)
+		self.funcSigs = new(map[string]check.FnSig)
+		self.funcModules = new(map[string]string)
+		self.funcBuilders = new(map[string]wasm.FuncBuilder)
+		self.reachable = new(map[string]bool)
+		self.reachOrder = new([]string)
+		self.tableSlots = new(map[string]int64)
+		self.globalAddrs = new(map[string]int64)
+		self.globalTypes = new(map[string]check.SType)
+		self.globalNodes = new(map[string]syntax.Node)
+		self.globalOrder = new([]string)
+		self.constNodes = new(map[string]syntax.Node)
+		self.constTypes = new(map[string]check.SType)
+		self.enums = new(map[string]map[string]int64)
+		self.layouts = new(map[string]WasmStructLayout)
+		self.staticBase = 4096
+		self.staticData = new([]byte)
+		self.stringAddrs = new(map[string]int64)
+		self.vtableAddrs = new(map[string]int64)
+		self.initHooks = new([]string)
+		self.publicExports = new([]string)
+		self.topLevelStmts = new([]syntax.Node)
+		self.lambdaCount = 0
+		self.pendingLambdas = new([]syntax.Node)
+		self.pendingLambdaKeys = new([]string)
+		self.pendingLambdaModules = new([]string)
+		self.pendingLambdaEnvLayouts = new([]WasmStructLayout)
+		self.errors = new([]string)
+
+		self.folder = new compiler.LibraryContract
+		self.folder.moduleName = self.primaryModule
+		self.folder.constNodes = a.constNodes
+		self.folder.loadedModules = a.loadedModules
+		self.folder.loadedFiles = a.loadedFiles
+		self.folder.structs = a.structs
+		self.folder.interfaces = a.interfaces
+		for name, info = a.consts
+		{
+			if info != nil and info.typ != nil
+			{
+				self.folder.constTypes[name] = info.typ
+				self.constTypes[name] = info.typ
+			}
+		}
+		for name, info = a.enums
+		{
+			if info != nil
+			{
+				self.folder.enums[name] = info.entries
+				self.enums[name] = info.entries
+			}
+		}
+		for name, node = a.constNodes
+		{
+			self.constNodes[name] = node
+		}
+	}
+
+	fn fail(msg:string)
+	{
+		append(self.errors, msg)
+	}
+
+	// wasmValType maps a Meh semantic type to its single Wasm value type.
+	// Floats use f32/f64; all integers, bools, pointers, strings, slices,
+	// classes, structs (by shadow-stack pointer), and interfaces use i64.
+	fn wasmValType(t:check.SType) byte
+	{
+		if t == nil
+		{
+			ret wasm.ValI64
+		}
+		if t.kind == check.TK.Float
+		{
+			if t.width == 32
+			{
+				ret wasm.ValF32
+			}
+			ret wasm.ValF64
+		}
+		ret wasm.ValI64
+	}
+
+	fn alignStatic(align:int64)
+	{
+		if align <= 1
+		{
+			ret
+		}
+		cur = self.staticBase + len(self.staticData)
+		rem = cur % align
+		if rem != 0
+		{
+			pad = align - rem
+			for i = 0; i < pad; i += 1
+			{
+				append(self.staticData, byte(0))
+			}
+		}
+	}
+
+	fn allocStatic(size:int64, align:int64) int64
+	{
+		self.alignStatic(align)
+		addr = self.staticBase + len(self.staticData)
+		for i = 0; i < size; i += 1
+		{
+			append(self.staticData, byte(0))
+		}
+		ret addr
+	}
+
+	fn writeStaticU32(addr:int64, val:uint64)
+	{
+		off = addr - self.staticBase
+		self.staticData[off] = byte(val & uint64(0xFF))
+		self.staticData[off + 1] = byte((val >> 8) & uint64(0xFF))
+		self.staticData[off + 2] = byte((val >> 16) & uint64(0xFF))
+		self.staticData[off + 3] = byte((val >> 24) & uint64(0xFF))
+	}
+
+	fn writeStaticU64(addr:int64, val:uint64)
+	{
+		off = addr - self.staticBase
+		self.staticData[off] = byte(val & uint64(0xFF))
+		self.staticData[off + 1] = byte((val >> 8) & uint64(0xFF))
+		self.staticData[off + 2] = byte((val >> 16) & uint64(0xFF))
+		self.staticData[off + 3] = byte((val >> 24) & uint64(0xFF))
+		self.staticData[off + 4] = byte((val >> 32) & uint64(0xFF))
+		self.staticData[off + 5] = byte((val >> 40) & uint64(0xFF))
+		self.staticData[off + 6] = byte((val >> 48) & uint64(0xFF))
+		self.staticData[off + 7] = byte((val >> 56) & uint64(0xFF))
+	}
+
+	// internString places an immortal 32-byte meh.str header + UTF-8 bytes +
+	// NUL terminator in static data and returns the header's linear address.
+	// Layout (matches runtime/strings.meh): rc@0 (0x7FFFFFFF), data@8, cap@16, len@24.
+	fn internString(text:string) int64
+	{
+		existing, ok = self.stringAddrs[text]
+		if ok
+		{
+			ret existing
+		}
+		bs = strbytes(text)
+		dataAddr = self.allocStatic(len(bs) + 1, 8)
+		off = dataAddr - self.staticBase
+		for i = 0; i < len(bs); i += 1
+		{
+			self.staticData[off + i] = bs[i]
+		}
+		self.staticData[off + len(bs)] = byte(0)
+
+		hdrAddr = self.allocStatic(32, 8)
+		self.writeStaticU32(hdrAddr, uint64(0x7FFFFFFF))
+		self.writeStaticU64(hdrAddr + 8, uint64(dataAddr))
+		self.writeStaticU64(hdrAddr + 16, uint64(len(bs) + 1))
+		self.writeStaticU64(hdrAddr + 24, uint64(len(bs)))
+		self.stringAddrs[text] = hdrAddr
+		ret hdrAddr
+	}
+
+	fn resolveType(name:string) check.SType
+	{
+		ret self.folder.typeFromTypeName(name)
+	}
+
+	fn structLayout(name:string) WasmStructLayout
+	{
+		existing, ok = self.layouts[name]
+		if ok
+		{
+			ret existing
+		}
+		info = self.a.structs[name]
+		if info == nil
+		{
+			dot = check.StrIndexOf(name, ".")
+			if dot >= 0
+			{
+				bare = strings.Substring(name, dot + 1, len(name) - dot - 1)
+				info = self.a.structs[bare]
+			}
+		}
+		if info == nil
+		{
+			ret nil
+		}
+		lay = new WasmStructLayout(name, info.isClass)
+		offset:int64 = 0
+		if info.isClass
+		{
+			// Class header: refcount@0 (4 bytes, padded to 8).
+			offset = 8
+		}
+		for i = 0; i < len(info.fields); i += 1
+		{
+			f = info.fields[i]
+			if info.isUnion
+			{
+				lay.fieldOffsets[f.name] = 0
+				lay.fieldTypes[f.name] = f.typ
+				append(lay.fieldOrder, f.name)
+				if offset < 8
+				{
+					offset = 8
+				}
+			}
+			else
+			{
+				lay.fieldOffsets[f.name] = offset
+				lay.fieldTypes[f.name] = f.typ
+				append(lay.fieldOrder, f.name)
+				offset += 8
+			}
+		}
+		if offset < 8
+		{
+			offset = 8
+		}
+		lay.size = offset
+		self.layouts[name] = lay
+		ret lay
+	}
+
+	fn getTableSlot(fnKey:string) int64
+	{
+		slot, ok = self.tableSlots[fnKey]
+		if ok
+		{
+			ret slot
+		}
+		fIdx, found = self.funcIndices[fnKey]
+		if !found
+		{
+			ret 0
+		}
+		slot = self.mod.AddTableFunc(fIdx)
+		self.tableSlots[fnKey] = slot
+		ret slot
+	}
+
+	fn lookupFunc(name:string, curModule:string) string, int64, bool
+	{
+		if curModule != "" and curModule != "main" and !strings.Contains(name, ".")
+		{
+			qualified = curModule + "." + name
+			idx, ok = self.funcIndices[qualified]
+			if ok
+			{
+				ret qualified, idx, true
+			}
+		}
+		idx, ok = self.funcIndices[name]
+		if ok
+		{
+			ret name, idx, true
+		}
+		if !strings.Contains(name, ".")
+		{
+			rtKey = "runtime." + name
+			idx, ok = self.funcIndices[rtKey]
+			if ok
+			{
+				ret rtKey, idx, true
+			}
+		}
+		ret "", -1, false
+	}
+
+	fn lookupGlobal(name:string, curModule:string) string, int64, bool
+	{
+		if curModule != "" and curModule != "main" and !strings.Contains(name, ".")
+		{
+			qualified = curModule + "." + name
+			addr, ok = self.globalAddrs[qualified]
+			if ok
+			{
+				ret qualified, addr, true
+			}
+		}
+		addr, ok = self.globalAddrs[name]
+		if ok
+		{
+			ret name, addr, true
+		}
+		if !strings.Contains(name, ".")
+		{
+			rtKey = "runtime." + name
+			addr, ok = self.globalAddrs[rtKey]
+			if ok
+			{
+				ret rtKey, addr, true
+			}
+		}
+		ret "", 0, false
+	}
+}

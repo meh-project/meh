@@ -1,17 +1,75 @@
 @mod runtime
 
-// WASI supplies a process allocator, but not the Unix mmap ABI used by the
-// native arena runtime. Keep the ordinary managed-data path usable in the
-// browser/WASI build and leave coroutine stacks explicitly unsupported.
-// The WASM build supplies these two symbols from wasm_alloc_wasm32.s. Keep
-// the allocator ABI as a pair of raw functions so the ordinary managed-data
-// path does not depend on a C allocator or a host-specific libc.
-extern fn meh_wasm_malloc(size:uint64) uint64
-extern fn meh_wasm_free(address:uint64)
+// Native WebAssembly linear-memory allocator. Uses a simple bump allocator
+// backed by Wasm memory.grow plus a 16-class power-of-two free list so
+// runtimeRawFree reclaims memory instead of leaking whole 64 KiB pages.
+extern fn meh_wasm_memory_grow(pages:int64) int64
 
-// The page allocator has no shared free lists or startup lock.
+mut wasmBumpPtr:uint64 = 0
+mut wasmBumpEnd:uint64 = 0
+mut wasmFreeHeads:uint64 = 0
+
 fn allocInit()
 {
+}
+
+fn allocEnsureLock()
+{
+}
+
+fn allocWorkerCacheRelease(_worker:uint64)
+{
+}
+
+fn wasmSizeClass(size:uint64) int64, uint64
+{
+	if size <= 16
+	{
+		ret 0, 16
+	}
+	cls:int64 = 0
+	cap:uint64 = 16
+	for (cls < 15) and (cap < size)
+	{
+		cap = cap * 2
+		cls += 1
+	}
+	if cap < size
+	{
+		// Large allocation (> 512 KiB): 16-byte aligned, not pooled.
+		aligned = (size + 15) & (~uint64(15))
+		ret -1, aligned
+	}
+	ret cls, cap
+}
+
+fn wasmBumpAlloc(bytes:uint64) uint64
+{
+	aligned = (bytes + 15) & (~uint64(15))
+	if (wasmBumpPtr == 0) or ((wasmBumpPtr + aligned) > wasmBumpEnd)
+	{
+		pages = int64((aligned + 65535) >> 16)
+		if pages < 1
+		{
+			pages = 1
+		}
+		prev = meh_wasm_memory_grow(pages)
+		if prev < 0
+		{
+			ret 0
+		}
+		start = uint64(prev) << 16
+		// Never return address 0 (nil sentinel).
+		if start == 0
+		{
+			start = 4096
+		}
+		wasmBumpPtr = start
+		wasmBumpEnd = (uint64(prev) + uint64(pages)) << 16
+	}
+	addr = wasmBumpPtr
+	wasmBumpPtr = wasmBumpPtr + aligned
+	ret addr
 }
 
 fn runtimeRawAlloc(size:uint64) uint64
@@ -24,17 +82,42 @@ fn runtimeRawAlloc(size:uint64) uint64
 	{
 		size = 1
 	}
-	if size > (0x7FFFFFFFFFFFFFEF - 8)
+	if size > (uint64(0x7FFFFFFF) - 16)
 	{
 		meh_oom()
 	}
-	base = meh_wasm_malloc(size + 8)
-	if base == uint(0)
+	if wasmFreeHeads == 0
+	{
+		wasmFreeHeads = wasmBumpAlloc(16 * 8)
+		if wasmFreeHeads == 0
+		{
+			meh_oom()
+		}
+		for i = 0; i < 16; i += 1
+		{
+			rawStore64(wasmFreeHeads, i * 8, 0)
+		}
+	}
+	cls, payload = wasmSizeClass(size)
+	if cls >= 0
+	{
+		head = rawLoadU64(wasmFreeHeads, cls * 8)
+		if head != 0
+		{
+			next = rawLoadU64(head, 8)
+			rawStore64(wasmFreeHeads, cls * 8, next)
+			rawStore64(head, 0, payload)
+			ret head + 16
+		}
+	}
+	base = wasmBumpAlloc(payload + 16)
+	if base == 0
 	{
 		meh_oom()
 	}
-	rawStore64(base, 0, size)
-	ret base + 8
+	rawStore64(base, 0, payload)
+	rawStore64(base, 8, 0)
+	ret base + 16
 }
 
 fn allocPersistentTagged(size:uint64, _countScope:bool) uint64
@@ -67,14 +150,13 @@ fn runtimeRawRealloc(ptr:uint64, newSize:uint64) uint64
 		runtimeRawFree(ptr)
 		ret 0
 	}
-	oldSize:uint64 = rawLoadU64(ptr - 8, 0)
+	oldSize = rawLoadU64(ptr - 16, 0)
 	if newSize <= oldSize
 	{
-		rawStore64(ptr - 8, 0, newSize)
 		ret ptr
 	}
 	dst = runtimeRawAlloc(newSize)
-	if oldSize > uint(0)
+	if oldSize > 0
 	{
 		bytesMoveRaw(dst, ptr, int64(oldSize))
 	}
@@ -89,13 +171,22 @@ fn allocMeasuredRequest(size:uint64, _countScope:bool) uint64
 
 fn runtimeRawFree(address:uint64)
 {
-	if address != uint(0)
+	if address == 0
 	{
-		if runtimeDiagnosticsEnabled
-		{
-			memoryStatsAdd(MemoryStatRawFrees, 1)
-		}
-		meh_wasm_free(address - 8)
+		ret
+	}
+	if runtimeDiagnosticsEnabled
+	{
+		memoryStatsAdd(MemoryStatRawFrees, 1)
+	}
+	base = address - 16
+	payload = rawLoadU64(base, 0)
+	cls, _ = wasmSizeClass(payload)
+	if (cls >= 0) and (wasmFreeHeads != 0)
+	{
+		head = rawLoadU64(wasmFreeHeads, cls * 8)
+		rawStore64(base, 8, head)
+		rawStore64(wasmFreeHeads, cls * 8, base)
 	}
 }
 
@@ -105,7 +196,7 @@ fn classAlloc(size:int64) uint64
 	{
 		size = 0
 	}
-	ptr = runtimeRawAlloc(uint(size))
+	ptr = runtimeRawAlloc(uint64(size))
 	rawStore32(ptr, 0, 1)
 	if runtimeLeakTrackingEnabled
 	{
@@ -114,7 +205,6 @@ fn classAlloc(size:int64) uint64
 	ret ptr
 }
 
-// Hosted allocation observations require a native harness.
 fn RuntimeMeasureAllocations(_body:fn ()) int64, int64
 {
 	ret -1, -1
