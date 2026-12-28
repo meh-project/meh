@@ -79,15 +79,6 @@ refuse package --static-runtime --static-stdlib --format tgz -o "$PWD/archive.tg
 cmp foreign archive.tgz
 
 printf 'fn Answer() int64 { ret 23 }\n' >leaf.meh
-ln -s missing output.ll
-refuse emit-ir --freestanding --runtime none --target wasi/wasm32 leaf.meh -o output.ll
-[ -L output.ll ] && [ ! -e missing ]
-rm output.ll
-ln -s foreign output.ll
-refuse emit-ir --force --freestanding --runtime none --target wasi/wasm32 leaf.meh -o output.ll
-cmp foreign output.ll
-invoke emit-ir --freestanding --runtime none --target wasi/wasm32 leaf.meh -o owned.ll
-invoke emit-ir --freestanding --runtime none --target wasi/wasm32 leaf.meh -o owned.ll
 
 mkdir -p script-root/mehc/script-lib script-out
 : >script-root/mehkfile

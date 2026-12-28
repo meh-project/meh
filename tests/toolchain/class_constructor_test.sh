@@ -16,7 +16,7 @@ cp "$root/tests/toolchain/fixtures/arm64_class_lookup_unit.meh" "$tmp/lookup/mai
 	printf '@mod mehc\n@inc strings\n'
 	awk '/^fn arm64ClassInfo\(/ { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64/lowering/aggregates/arm64_backend_layout.meh"
 	for declaration in 'enum TK' 'class SType'; do
-		awk -v start="$declaration" '$0==start { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/compiler/a_types.meh"
+		awk -v start="$declaration" '$0==start { copying=1 } copying { print } copying && /^}/ { exit }' "$root/stdlib/check/a_types.meh"
 	done
 	for name in arm64TypeName arm64TypeKey arm64QualifiedNameSuffix arm64DeclaredType; do
 		awk -v start="fn $name(" 'index($0,start)==1 { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64/lowering/aggregates/arm64_backend_types.meh"
@@ -24,16 +24,14 @@ cp "$root/tests/toolchain/fixtures/arm64_class_lookup_unit.meh" "$tmp/lookup/mai
 	sed '/^@mod /d; /^@inc /d' "$root/mehc/arm64/lowering/statements/arm64_declared_names.meh"
 } > "$tmp/lookup/helper.meh"
 "$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/lookup"
-for backend in '' llvm; do
-	MEH_BACKEND=$backend MEH_CACHE_DIR="$tmp/lookup-cache" "$timeout" -k 5 180 "$compiler" build \
-		"$tmp/lookup" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
-		-o "$tmp/lookup-unit" --force >"$tmp/lookup.log" 2>&1 || { cat "$tmp/lookup.log" >&2; exit 1; }
-	MEH_LEAK=1 "$timeout" -k 5 10 "$tmp/lookup-unit" >"$tmp/lookup.stdout" 2>"$tmp/lookup.stderr"
-	printf 'class lookup oracle passed\n' >"$tmp/lookup.expected"
-	cmp "$tmp/lookup.expected" "$tmp/lookup.stdout"
-	printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' >"$tmp/lookup.expected"
-	cmp "$tmp/lookup.expected" "$tmp/lookup.stderr"
-done
+MEH_CACHE_DIR="$tmp/lookup-cache" "$timeout" -k 5 180 "$compiler" build \
+	"$tmp/lookup" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
+	-o "$tmp/lookup-unit" --force >"$tmp/lookup.log" 2>&1 || { cat "$tmp/lookup.log" >&2; exit 1; }
+MEH_LEAK=1 "$timeout" -k 5 10 "$tmp/lookup-unit" >"$tmp/lookup.stdout" 2>"$tmp/lookup.stderr"
+printf 'class lookup oracle passed\n' >"$tmp/lookup.expected"
+cmp "$tmp/lookup.expected" "$tmp/lookup.stdout"
+printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' >"$tmp/lookup.expected"
+cmp "$tmp/lookup.expected" "$tmp/lookup.stderr"
 
 build_run()
 {
@@ -52,9 +50,8 @@ build_run()
 	[ ! -s "$tmp/stderr" ]
 }
 
-# Plain struct fields are currently supported by the LLVM backend.
 printf '%s\n' 'before method' 'matches: false' 'after method' >"$tmp/expected"
-MEH_BACKEND=llvm build_run identity "$root/tests/lang/class_identity.meh"
+build_run identity "$root/tests/lang/class_identity.meh"
 
 mkdir -p "$tmp/project/local"
 touch "$tmp/project/mehkfile"
@@ -86,9 +83,5 @@ fn main() int64
 }
 EOF
 printf '%s\n' 'qualified constructors ok' >"$tmp/expected"
-MEH_BACKEND=llvm build_run qualified "$tmp/project/main.meh"
-
-if [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ]; then
-	MEH_BACKEND= build_run direct-qualified "$tmp/project/main.meh"
-fi
+build_run qualified "$tmp/project/main.meh"
 echo "class_constructor_test: ok"

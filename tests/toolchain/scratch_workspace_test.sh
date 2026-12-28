@@ -111,33 +111,7 @@ if [ "$(count_workspaces "$work/tmp_saved")" != "1" ]; then
 	exit 1
 fi
 
-# 5. emit-ir writes to stdout by default and creates no .ll file in source/cwd.
-mkdir -p "$work/ir_cwd"
-cat >"$work/ir_cwd/leaf.meh" <<'MEH'
-fn answer() int64
-{
-	ret 42
-}
-MEH
-(
-	cd "$work/ir_cwd"
-	"$compiler" emit-ir --stdlib "$stdlib" --freestanding --runtime none --target wasi/wasm32 leaf.meh >ir.out 2>ir.err
-)
-if [ -e "$work/ir_cwd/leaf.ll" ]; then
-	printf 'FAIL: emit-ir without -o created leaf.ll in source directory\n' >&2
-	exit 1
-fi
-if ! grep -q 'define ' "$work/ir_cwd/ir.out"; then
-	printf 'FAIL: emit-ir without -o did not write LLVM IR to stdout\n' >&2
-	exit 1
-fi
-"$compiler" emit-ir --stdlib "$stdlib" --freestanding --runtime none --target wasi/wasm32 "$work/ir_cwd/leaf.meh" -o "$work/ir_cwd/explicit.ll" >/dev/null 2>&1
-if [ ! -s "$work/ir_cwd/explicit.ll" ]; then
-	printf 'FAIL: emit-ir -o did not write explicit.ll\n' >&2
-	exit 1
-fi
-
-# 6. Signal cleanup (SIGTERM) removes the active scratch workspace before exiting.
+# 5. Signal cleanup (SIGTERM) removes the active scratch workspace before exiting.
 cat >"$work/src/slow_test.meh" <<'MEH'
 @inc os
 @inc test
@@ -197,4 +171,4 @@ if [ "$(count_workspaces "$work/tmp_build")" != "0" ]; then
 	exit 1
 fi
 
-printf 'PASS: scratch workspace, --save-temps, emit-ir stdout, signal cleanup, and CLI flags\n'
+printf 'PASS: scratch workspace, --save-temps, signal cleanup, and CLI flags\n'

@@ -12,7 +12,6 @@ set -eu
 #   tests/lang/run.sh http
 #   tests/lang/run.sh unused
 #   tests/lang/run.sh fields     # field/argument evaluation and cancellation
-#   tests/lang/run.sh llvm-fields # explicit LLVM backend and tools
 #   tests/lang/run.sh ownership  # native ARM64 completion and cancellation
 #   tests/lang/run.sh all        # everything (the default)
 #
@@ -308,7 +307,6 @@ chunk_all()
 	chunk_unused
 }
 
-# Keep explicit LLVM controls opt-in so the default suite can use native tools.
 chunk_fields()
 {
 	build_and_run "$self" evaluation-order "$root/tests/lang/evaluation_order.meh"
@@ -317,12 +315,6 @@ chunk_fields()
 	build_and_run "$self" argument-temporary-cancel "$root/tests/lang/argument_temporary_cancel.meh"
 	build_and_run "$self" argument-temporary-cancel-manual "$root/tests/lang/argument_temporary_cancel_manual"
 }
-
-chunk_llvm_fields()
-(
-	export MEH_BACKEND=llvm
-	chunk_fields
-)
 
 # chunk_parallel runs the independent chunks concurrently. They share the
 # read-only self-hosted compiler and use their own temp and cache directories.
@@ -355,7 +347,6 @@ for chunk in "$@"; do
 	http) ensure_self; chunk_http ;;
 	unused) ensure_self; chunk_unused ;;
 	fields) ensure_self; chunk_fields ;;
-	llvm-fields) ensure_self; chunk_llvm_fields ;;
 	ownership) ensure_self; sh "$root/tests/toolchain/arm64_native_ownership_test.sh" "$self" ;;
 	parallel) chunk_parallel ;;
 	all) ensure_self; chunk_all ;;

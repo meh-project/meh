@@ -66,20 +66,4 @@ for source in custom default runtime-first; do
 		fi
 	done
 done
-if ! MEH_BACKEND=llvm MEH_CACHE_DIR="$tmp/tsan-cache" "$timeout" -k 10 90 "$compiler" \
-	build "$root/tests/toolchain/fixtures/global_name_collision/primary.meh" --stdlib "$stdlib" \
-	--runtime full --workers 4 --debug-info --sanitize=thread --force "$@" -o "$tmp/tsan" \
-	> "$tmp/tsan.build.log" 2>&1; then
-	cat "$tmp/tsan.build.log" >&2
-	echo 'global_name_collision_test: LLVM thread-sanitized build failed' >&2
-	exit 1
-fi
-if ! MEHPROCS=4 MEH_LEAK=1 TSAN_OPTIONS=halt_on_error=1:exitcode=66 "$timeout" -k 5 30 \
-	"$tmp/tsan" > "$tmp/tsan.stdout" 2> "$tmp/tsan.stderr"; then
-	cat "$tmp/tsan.stdout" "$tmp/tsan.stderr" >&2
-	echo 'global_name_collision_test: LLVM thread-sanitized run failed' >&2
-	exit 1
-fi
-cmp "$tmp/expected.stdout" "$tmp/tsan.stdout"
-cmp "$tmp/expected.stderr" "$tmp/tsan.stderr"
-echo "global_name_collision_test: $linkage primary/runtime/module globals and LLVM TSan execution passed"
+echo "global_name_collision_test: $linkage primary/runtime/module globals passed"

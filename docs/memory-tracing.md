@@ -1,8 +1,6 @@
 # Memory operation tracing
 
-Current acceptance covers the Darwin ARM64 native backend. The LLVM concurrent
-fixture also crashes against the unmodified runtime with tracing disabled
-(`bytesZeroRaw`); LLVM trace acceptance remains deferred.
+Current acceptance covers the Darwin ARM64 native backend.
 
 Build an instrumented programme and keep its exact unstripped executable:
 

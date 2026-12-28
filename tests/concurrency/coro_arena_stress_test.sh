@@ -58,21 +58,6 @@ capture_build()
 	shift
 	[ -n "$artifact_dir" ] || return 0
 	copy_artifact "$tmp/$name" "$name.bin"
-	if $stage1; then
-		MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-			MEH_CACHE_DIR="$tmp/ir-cache-$name" "$compiler" emit-ir \
-			"$root/tests/concurrency/coro_arena_stress.meh" \
-			--runtime full --stdlib "$root/stdlib" -o "$tmp/$name.ll" --force "$@" \
-			>/dev/null 2>"$tmp/$name.ir.err" || true
-	else
-		env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
-			MEH_CACHE_DIR="$tmp/ir-cache-$name" "$compiler" emit-ir \
-			"$root/tests/concurrency/coro_arena_stress.meh" \
-			--runtime full --stdlib "$root/stdlib" -o "$tmp/$name.ll" --force "$@" \
-			>/dev/null 2>"$tmp/$name.ir.err" || true
-	fi
-	copy_artifact "$tmp/$name.ll" "$name.ll"
-	copy_artifact "$tmp/$name.ir.err" "$name.ir.stderr"
 	if command -v llvm-nm >/dev/null 2>&1; then
 		llvm-nm -a "$tmp/$name" >"$tmp/$name.symbols" 2>&1 || true
 	elif command -v nm >/dev/null 2>&1; then

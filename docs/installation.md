@@ -68,8 +68,7 @@ Linux scalar programmes built with `--runtime none` can emit a self-contained
 ELF executable directly on ARM64 and AMD64, including initialised globals and
 zero-fill storage. On Linux ARM64, `--runtime none --linker=mld` also supports
 standalone assembly inputs in stripped executables by default.
-Cross-builds need matching target sysroots. LLVM code generation and
-`mehc emit-ir` are reserved for experimental WASI builds.
+Cross-builds need matching target sysroots.
 Run `mehc doctor` after building to inspect resolved paths and versions.
 See [toolchain prerequisites](#toolchain-prerequisites) and [cross builds](#cross-builds).
 
@@ -349,14 +348,7 @@ Missing tools are diagnosed before build-cache reuse, and selected tool paths
 and executable contents contribute to cache fingerprints. `mehc check` stays independent
 of native build tools. `mehc doctor` reports resolved tool paths and versions.
 
-The standalone `scripts/wasm-build.sh` uses a WASI-capable `CC` or `cc`,
-LLVM's `llc` and `LD` or `wasm-ld`. It requires
-`WASI_SYSROOT` to point to a WASI SDK sysroot containing wasi-libc. SDK discovery,
-general shell utilities and signing tools remain platform tools.
-
-`mehc emit-ir --sanitize=address` runs LLVM's AddressSanitizer pass with
-`opt`. Linking the resulting IR requires a compatible target ASan runtime.
-Native address checks cover memory regions poisoned by the ASan runtime.
+SDK discovery, general shell utilities and signing tools remain platform tools.
 
 On Linux AMD64 with the checked hosted runtime, coroutines can call ordinary
 C functions with scalar, string, error and scalar-list arguments. C calls

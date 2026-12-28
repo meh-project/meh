@@ -22,8 +22,6 @@ ARM64, and Windows on AMD64.
 
 ## WASI
 
-- Remove the LLVM dependency by adding native WebAssembly code generation and
-  WASI linking.
 - Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
   and frame pointers.
 

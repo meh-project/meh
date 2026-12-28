@@ -42,20 +42,4 @@ if "$compiler" check --stdlib "$root/stdlib" "$root/tests/reject/invalid_byte_li
 	exit 1
 fi
 rg -q "(cannot initialise|out of range|cannot assign|overflows|does not fit)" "$tmp/reject.log" || { cat "$tmp/reject.log" >&2; exit 1; }
-# Keep a structural check too: LLVM poison need not manifest in every run.
-raw_opt="-O0"
-raw_source="$root/tests/security/unsigned_arithmetic/main.meh"
-if [ "$selfhost" = selfhost ]; then
-	# The current IR backend targets WASI. Inspect the same arithmetic bodies
-	# independently of the host-only environment reader used by main.
-	sed -e '/^@inc os$/d' -e '/^fn main()/,$d' "$raw_source" > "$tmp/arithmetic.meh"
-	raw_source="$tmp/arithmetic.meh"
-	raw_opt="--opt none --profile-symbols --freestanding -T wasm32-unknown-wasi"
-fi
-"$compiler" emit-ir --stdlib "$root/stdlib" "$raw_source" $raw_opt \
-	${MEH_TEST_RUNTIME_ARGS:-} -o "$tmp/raw.ll" --force
-awk '/^define .*unsigned(Add|Subtract|Multiply)\(/ { active=1; found++ }
-	active && / (add|sub|mul) (nsw|nuw)/ { bad=1 }
-	active && /^}/ { active=0 }
-	END { exit bad || found != 3 }' "$tmp/raw.ll" || { echo 'unsigned arithmetic carries overflow promises' >&2; exit 1; }
 echo 'compiler security regressions passed'

@@ -72,7 +72,7 @@ assert_heading_order \
 
 assert_command_order \
 	new init \
-	check shape modules plan dump-ast emit-ir docs \
+	check shape modules plan dump-ast docs \
 	build run testify test bench \
 	module update tidy \
 	install package dist \

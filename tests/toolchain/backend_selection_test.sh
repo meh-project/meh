@@ -95,8 +95,6 @@ cp "$work/expected" "$work/offline"
 if MEH_CACHE_DIR="$work/unavailable-cache" build -T linux/amd64 --runtime none -o "$work/offline"; then fail 'cache-free build accepted a foreign replacement'; fi
 cmp "$work/expected" "$work/offline"
 
-if build -T wasm32-unknown-wasi -o "$work/wasi"; then fail 'unsupported WASI build succeeded'; fi
-grep -Fq 'IR-only emission remains available' "$work/build.log" || fail 'missing WASI build diagnostic'
-"$compiler" emit-ir "$work/main.meh" --stdlib "$stdlib" -T wasm32-unknown-wasi -o "$work/wasi.ll" >"$work/ir.log" 2>&1 || fail 'WASI IR emission failed'
-test -s "$work/wasi.ll" || fail 'WASI IR is empty'
-printf '%s\n' 'Target selection, output ownership, sidecar publication and WASI IR passed'
+build -T wasi/wasm32 --runtime none -o "$work/wasi.wasm" || fail 'native WASI build failed'
+test -s "$work/wasi.wasm" || fail 'WASI build did not publish a module'
+printf '%s\n' 'Target selection, output ownership, sidecar publication and native WASI passed'
