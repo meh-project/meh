@@ -13,8 +13,8 @@ contains the current compiler, runtime, standard library, examples, tools,
 basic getting-started documentation and focused tests.
 The implementation roadmap is [TODO.md](TODO.md).
 
-Use `@inc module` and qualify imported names as `module.Name`. Legacy flat
-imports are deprecated and scheduled for removal.
+Use `@inc module` and qualify imported names as `module.Name`. The legacy `@dot`
+flat-import directive has been removed.
 
 
 ## Supported platforms
@@ -26,12 +26,11 @@ imports are deprecated and scheduled for removal.
 | FreeBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Dynamic ELF cross-builds support sysroot-free synthetic stubs; static or C cross-builds use a matching FreeBSD 15.1 sysroot. |
 | NetBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Hosted cross-builds use a NetBSD 11.1 sysroot. |
 | Windows AMD64 | Build runtime-free and hosted PE32+ console executables, static COFF libraries and DLLs. Hosted builds support embedded or shared Meh runtime and standard-library providers. |
-| WASI | Experimental IR emission. Hosted support is deferred until after v1.0.0. |
+| WASI | Native WebAssembly backend (`-T wasi/wasm32`), emitting `.wasm` directly with no LLVM dependency. |
 | Ennui and freestanding ARM64 and AMD64 | Ennui uses native POOKA/ENCL output by default. Runtime-free ARM64 and AMD64 kernels use native code generation. |
 
 Linux, macOS and FreeBSD are the primary native platforms. NetBSD and OpenBSD
-are best effort. Embedded devices
-and practical WASM execution and embedding remain goals.
+are best effort. Embedded devices and expanded WASI runtime coverage remain goals.
 
 ## Build and install
 
@@ -88,8 +87,8 @@ command names, flags, option values and paths.
 
 ## Distribution
 
-LLVM code generation and `emit-ir` are reserved for experimental WASI builds.
-Supported native builds use Meh's in-process assembler and linker by default.
+Meh has no LLVM dependency: ARM64, AMD64 and WebAssembly/WASI all use Meh's
+in-process native code generators, assembler and linker by default.
 External fallback uses `CC` or `cc` and `LD` or the platform's default linker.
 Use `--cc` or `--linker` to select tools explicitly, or pass
 `--no-external-tools` to require in-process build tools for native targets.
@@ -149,11 +148,14 @@ and timings under `/tmp/meh-build`.
 - `--memory=arena`: opt-in 4 MiB chunk bump-pointer allocator that skips ARC
   refcounting and `rawFree` and suppresses ARC codegen on ARM64 and AMD64. Best suited
   to short-lived batch tools, compilers, and high-speed packaging where higher
-  peak RSS is acceptable. Use `stdlib/mem` (`mem.NewArena()` / `Reset()`) to
-  reclaim per-phase chunks and large direct mappings in O(1); outside arena mode
-  `mem` operations are safe no-ops. `defer` statements and value-type `struct`
-  copies still run normally; automatic class `deinit` is skipped. Cannot be
-  combined with `--leakcheck` or `--runtime=full`.
+  peak RSS is acceptable. Use `stdlib/mem` (`mem.Mark()` / `mem.Rewind()` for
+  active-arena checkpoints, or independent slab-owning arenas via
+  `mem.NewArena()`, `mem.SwitchArena()`, `a.Mark()` / `a.Rewind()`, `a.Reset()`,
+  and `a.Destroy()`) to reclaim per-phase chunks and large direct mappings in O(1),
+  and `mem.Permanent()` / `mem.EnterPersistent()` / `mem.ExitPersistent()` for
+  long-lived allocations; outside arena mode `mem` operations are safe no-ops.
+  `defer` statements and value-type `struct` copies still run normally; automatic
+  class `deinit` is skipped. Cannot be combined with `--leakcheck` or `--runtime=full`.
 
 ## Memory operation tracing
 
@@ -207,7 +209,8 @@ Licensed under the [MIT licence](LICENSE).
 
 ## Release documentation
 
-Run `./release vX.Y.Z` to tag both checkouts, build and verify all packages,
-and publish one GitHub release. Run `./publish --check vX.Y.Z` for local
-acceptance. The [release guide](../meh-docs/runbooks/distribution.md) covers
-signing identities, notarisation and resuming an interrupted release.
+Run `./package` to bootstrap and build release archives, runtime bundles, macOS
+installers, VS Code extension and documentation archives, then `./release` to
+publish via `mehlease`. Run `sh scripts/release-gate.sh` for release acceptance.
+The [release guide](../meh-docs/runbooks/distribution.md) covers signing
+identities, notarisation and resuming an interrupted release.
