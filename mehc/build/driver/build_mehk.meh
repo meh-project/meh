@@ -227,6 +227,193 @@ fn buildDeclarativeProjects(dir:string, graph:json.JsonValue, o:BuildOptions) in
 		}
 	}
 	buildPlanLibraries = isCompilerProject(dir) or !nativeMehTarget(selectedTarget(o))
+	allBinaries = true
+	for i = 0; i < projects.Len(); i += 1
+	{
+		for target = graphTargets(projects.At(i).Get("targets"))
+		{
+			if target.kind != "binary"
+			{
+				allBinaries = false
+			}
+		}
+	}
+	earlyJobs, earlyRC = findEarlyStaticJobs(dir, projects, o, buildPlanLibraries, allBinaries)
+	if earlyRC != 0
+	{
+		ret earlyRC
+	}
+	rc = int64(0)
+	if len(earlyJobs) == 0
+	{
+		rc = buildDeclarativeProjectsBody(dir, projects, o, buildPlanLibraries, allBinaries, new(map[string]bool))
+	}
+	else if len(earlyJobs) == 1
+	{
+		rc = buildDeclarativeProjectsWithOneEarlyJob(dir, projects, o, buildPlanLibraries, allBinaries, earlyJobs[0])
+	}
+	else
+	{
+		rc = buildDeclarativeProjectsWithTwoEarlyJobs(dir, projects, o, buildPlanLibraries, allBinaries, earlyJobs[0], earlyJobs[1])
+	}
+	if rc != 0
+	{
+		ret rc
+	}
+	if mehkDeclaresHook(graph, "after")
+	{
+		ret runMehkAfter(dir, o)
+	}
+	ret 0
+}
+
+fn findEarlyStaticJobs(dir:string, projects:json.JsonValue, o:BuildOptions, buildPlanLibraries:bool, allBinaries:bool) []DeclarativeBuildJob, int64
+{
+	out = new([]DeclarativeBuildJob)
+	if !isCompilerProject(dir) or !buildPlanLibraries or !allBinaries or len(o.output) > 0 or compilerEffectiveCPUs() <= 1
+	{
+		ret out, 0
+	}
+	compilerJobs = new([]DeclarativeBuildJob)
+	otherStaticJobs = new([]DeclarativeBuildJob)
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		for target = graphTargets(project.Get("targets"))
+		{
+			if len(target.sources) == 0
+			{
+				continue
+			}
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			if planRequestsExternalRuntime(no)
+			{
+				continue
+			}
+			if declarativeSettingWins(no, no.modulePathExplicit)
+			{
+				module = project.Get("module").Str()
+				if len(module) > 0
+				{
+					no.modulePath = module
+				}
+			}
+			no.output = declarativeTargetOutput(dir, target, no)
+			if os.Mkdirall(os.Dir(no.output), 0o755) != nil
+			{
+				diagnosticMessage("error: could not create target output directory '" + os.Dir(no.output) + "'")
+				ret out, 1
+			}
+			no.sharedLibrary = false
+			job = new DeclarativeBuildJob
+			job.target = target
+			job.options = no
+			if os.Base(target.name) == "mehc"
+			{
+				append(compilerJobs, job)
+			}
+			else
+			{
+				append(otherStaticJobs, job)
+			}
+		}
+	}
+	candidates = new([]DeclarativeBuildJob)
+	for job = compilerJobs
+	{
+		append(candidates, job)
+	}
+	for job = otherStaticJobs
+	{
+		append(candidates, job)
+	}
+	if len(candidates) == 0
+	{
+		ret out, 0
+	}
+	earlyPerJobMB = int64(3072)
+	if strings.Contains(selectedTarget(candidates[0].options), "windows")
+	{
+		earlyPerJobMB = 4096
+	}
+	// Reserve one budget slot for the concurrent shared-provider + tool stream.
+	budget = compilerConcurrentJobBudget(earlyPerJobMB, 3) - 1
+	if budget <= 0
+	{
+		ret out, 0
+	}
+	if budget > 2
+	{
+		budget = 2
+	}
+	for i = 0; i < len(candidates) and i < budget; i += 1
+	{
+		append(out, candidates[i])
+	}
+	ret out, 0
+}
+
+fn buildDeclarativeProjectsWithOneEarlyJob(dir:string, projects:json.JsonValue, o:BuildOptions, buildPlanLibraries:bool, allBinaries:bool, earlyJob:DeclarativeBuildJob) int64
+{
+	earlyResults = [int64(0)]
+	earlyProcs = compilerEffectiveCPUs() / 2
+	if earlyProcs < 1
+	{
+		earlyProcs = 1
+	}
+	skip = new(map[string]bool)
+	skip[earlyJob.target.name] = true
+	// Spawn at function scope so the static target overlaps with shared
+	// runtime, stdlib, optional providers, and the remaining tool targets.
+	earlyHandle = co buildDeclaredBucketWorker(dir, [earlyJob], earlyProcs, 0, earlyResults)
+	rc = buildDeclarativeProjectsBody(dir, projects, o, buildPlanLibraries, allBinaries, skip)
+	wait(earlyHandle)
+	checkInterruptSignal()
+	if rc != 0
+	{
+		ret rc
+	}
+	ret earlyResults[0]
+}
+
+fn buildDeclarativeProjectsWithTwoEarlyJobs(dir:string, projects:json.JsonValue, o:BuildOptions, buildPlanLibraries:bool, allBinaries:bool, firstJob:DeclarativeBuildJob, secondJob:DeclarativeBuildJob) int64
+{
+	earlyResults = [int64(0), int64(0)]
+	cpus = compilerEffectiveCPUs()
+	firstProcs = cpus / 2
+	if firstProcs < 1
+	{
+		firstProcs = 1
+	}
+	secondProcs = cpus / 3
+	if secondProcs < 1
+	{
+		secondProcs = 1
+	}
+	skip = new(map[string]bool)
+	skip[firstJob.target.name] = true
+	skip[secondJob.target.name] = true
+	// Spawn both static targets at function scope so they overlap with shared
+	// runtime, stdlib, optional providers, and the remaining tool targets.
+	h0 = co buildDeclaredBucketWorker(dir, [firstJob], firstProcs, 0, earlyResults)
+	h1 = co buildDeclaredBucketWorker(dir, [secondJob], secondProcs, 1, earlyResults)
+	rc = buildDeclarativeProjectsBody(dir, projects, o, buildPlanLibraries, allBinaries, skip)
+	wait(h0)
+	wait(h1)
+	checkInterruptSignal()
+	if rc != 0
+	{
+		ret rc
+	}
+	if earlyResults[0] != 0
+	{
+		ret earlyResults[0]
+	}
+	ret earlyResults[1]
+}
+
+fn buildDeclarativeProjectsBody(dir:string, projects:json.JsonValue, o:BuildOptions, buildPlanLibraries:bool, allBinaries:bool, skipTargets:map[string]bool) int64
+{
 	pairs = new(map[string]RuntimeProviderPair)
 	if o.installProviderPairs != nil
 	{
@@ -298,13 +485,16 @@ fn buildDeclarativeProjects(dir:string, graph:json.JsonValue, o:BuildOptions) in
 		}
 	}
 	jobs = new([]DeclarativeBuildJob)
-	allBinaries = true
 	for i = 0; i < projects.Len(); i += 1
 	{
 		project = projects.At(i)
 		targets = graphTargets(project.Get("targets"))
 		for target = targets
 		{
+			if skipTargets[target.name]
+			{
+				continue
+			}
 			if len(target.sources) == 0
 			{
 				diagnosticMessage("error: target '" + target.name + "' has no sources")
@@ -435,10 +625,6 @@ fn buildDeclarativeProjects(dir:string, graph:json.JsonValue, o:BuildOptions) in
 		{
 			copyPlanOptionalProviders(pair.optional, o.planOptionalProviders)
 		}
-	}
-	if mehkDeclaresHook(graph, "after")
-	{
-		ret runMehkAfter(dir, o)
 	}
 	ret 0
 }
