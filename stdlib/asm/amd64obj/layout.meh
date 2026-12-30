@@ -1,5 +1,6 @@
 @mod amd64obj
 @inc asm/amd64
+@inc mem
 @inc object/emit
 @inc runtime
 
@@ -304,16 +305,26 @@ class prepareChunkResult
 	err:error
 }
 
-fn prepareSectionChunk(items:[]Item, start:int64, end:int64, zero:bool, elf:bool, coff:bool, features:int64, res:prepareChunkResult)
+fn prepareSectionChunk(items:[]Item, start:int64, end:int64, zero:bool, elf:bool, coff:bool, features:int64, res:prepareChunkResult, workerArena:mem.Arena)
 {
-	encs = new([]int64)
-	buf = new([]byte)
+	prev:mem.Arena = nil
+	if workerArena != nil
+	{
+		prev = mem.SwitchArena(workerArena)
+	}
+	n = end - start
+	encs = make([]int64, n)
+	buf = make([]byte, 0, n * 4)
 	for index = start; index < end; index += 1
 	{
 		data, err = prepareItem(items[index], zero, elf, coff, features)
 		if err != nil
 		{
 			res.err = err
+			if workerArena != nil
+			{
+				_ = mem.SwitchArena(prev)
+			}
 			ret
 		}
 		byteStart = len(buf)
@@ -321,20 +332,20 @@ fn prepareSectionChunk(items:[]Item, start:int64, end:int64, zero:bool, elf:bool
 		{
 			append(buf, value)
 		}
-		append(encs, (byteStart << 4) | len(data))
+		encs[index - start] = (byteStart << 4) | len(data)
 	}
 	res.encodings = encs
 	res.instructionBytes = buf
+	if workerArena != nil
+	{
+		_ = mem.SwitchArena(prev)
+	}
 }
 
 fn prepareSection(section:layoutSection, p:layoutInput) sectionLayout, error
 {
 	out = new sectionLayout
 	out.alignment = section.alignment
-	if p.perSymbolAtoms
-	{
-		out.atoms = new([]int64)
-	}
 	count = len(section.items)
 	workers:int64 = 1
 	if runtime.CurrentCoro() != uint(0)
@@ -354,13 +365,31 @@ fn prepareSection(section:layoutSection, p:layoutInput) sectionLayout, error
 		}
 		results = new([]prepareChunkResult)
 		handles = new([]int64)
+		workerArenas = new([]mem.Arena)
+		useArenas = mem.Active()
+		defer
+		{
+			for wa = workerArenas
+			{
+				if wa != nil
+				{
+					wa.Destroy()
+				}
+			}
+		}
 		for w = 0; w < workers; w += 1
 		{
 			start = (w * count) / workers
 			end = ((w + 1) * count) / workers
 			res = new prepareChunkResult
 			append(results, res)
-			h = co prepareSectionChunk(section.items, start, end, section.zero, p.elf, p.coff, p.features, res)
+			wa:mem.Arena = nil
+			if useArenas
+			{
+				wa = mem.NewArena()
+			}
+			append(workerArenas, wa)
+			h = co prepareSectionChunk(section.items, start, end, section.zero, p.elf, p.coff, p.features, res, wa)
 			append(handles, h)
 		}
 		for h = handles
@@ -372,45 +401,55 @@ fn prepareSection(section:layoutSection, p:layoutInput) sectionLayout, error
 		{
 			if res.err != nil
 			{
-				ret nil, res.err
+				msg = res.err.str()
+				cloned = ""
+				if len(msg) > 0
+				{
+					cloned = str(strbytes(msg), 0, len(msg))
+				}
+				ret nil, error(cloned)
 			}
 			totalBytes += len(res.instructionBytes)
 		}
 		out.instructionBytes = bytes(totalBytes)
+		out.offsets = make([]int64, count)
+		out.encodings = make([]int64, count)
+		if p.perSymbolAtoms
+		{
+			out.atoms = make([]int64, count)
+		}
 		byteBase:int64 = 0
+		itemIdx:int64 = 0
 		for res = results
 		{
 			chunkBytes = res.instructionBytes
-			for i = 0; i < len(chunkBytes); i += 1
+			if len(chunkBytes) > 0
 			{
-				out.instructionBytes[byteBase + i] = chunkBytes[i]
+				runtime.CopyBytes(out.instructionBytes, byteBase, chunkBytes, 0, len(chunkBytes))
 			}
 			for span = res.encodings
 			{
-				append(out.offsets, 0)
-				append(out.encodings, (((span >> 4) + byteBase) << 4) | (span & 15))
-				if p.perSymbolAtoms
-				{
-					append(out.atoms, 0)
-				}
+				out.encodings[itemIdx] = (((span >> 4) + byteBase) << 4) | (span & 15)
+				itemIdx += 1
 			}
 			byteBase += len(chunkBytes)
 		}
 		ret out, nil
 	}
-	for item = section.items
+	out.offsets = make([]int64, count)
+	out.encodings = make([]int64, count)
+	if p.perSymbolAtoms
+	{
+		out.atoms = make([]int64, count)
+	}
+	for index, item = section.items
 	{
 		data, err = prepareItem(item, section.zero, p.elf, p.coff, p.features)
 		if err != nil
 		{
 			ret nil, err
 		}
-		append(out.offsets, 0)
-		append(out.encodings, out.addEncoding(data))
-		if p.perSymbolAtoms
-		{
-			append(out.atoms, 0)
-		}
+		out.encodings[index] = out.addEncoding(data)
 	}
 	ret out, nil
 }
