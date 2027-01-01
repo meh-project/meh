@@ -9,6 +9,9 @@ class AMD64SelectArm
 	element:check.SType
 	channel:int64
 	value:int64
+	offset:int64
+	size:int64
+	managed:bool
 	label:string
 }
 
@@ -24,6 +27,7 @@ extend class AMD64LeafCode
 		arms = new([]AMD64SelectArm)
 		fallback:syntax.Node = nil
 		depth = self.depth
+		payloadTotal = int64(0)
 		for c = n.extra
 		{
 			if c.text == "default"
@@ -36,14 +40,31 @@ extend class AMD64LeafCode
 			{
 				ret
 			}
-			if !amd64LeafType(element)
+			size = int64(8)
+			if self.pairType(element)
 			{
-				self.fail(c, "native select requires a scalar channel payload")
-				ret
+				size = 16
+			}
+			else if self.heapTupleType(element)
+			{
+				layout = self.listTupleLayout(c, element, new(map[string]bool))
+				if layout == nil
+				{
+					ret
+				}
+				size = layout.layout.size
+			}
+			stride = ((size + 7) / 8) * 8
+			if stride < 8
+			{
+				stride = 8
 			}
 			arm = new AMD64SelectArm
 			arm.node = c
 			arm.element = element
+			arm.offset = payloadTotal
+			arm.size = size
+			arm.managed = self.module.channelManagedPayload(element)
 			arm.label = self.label()
 			self.expression(c.parts[0])
 			if self.error != "" or !self.rawStage(c)
@@ -53,19 +74,49 @@ extend class AMD64LeafCode
 			arm.channel = self.homeCount + self.depth
 			if c.text == "send"
 			{
-				self.expression(c.more[0])
-				self.coerceDouble(self.types.Type(c.more[0]), element)
-				self.narrow(element)
-				if element.kind == check.TK.Bool
+				if self.heapTupleType(element)
 				{
-					self.normaliseBoolean(0)
+					self.listTupleWord(c, c.more[0], element)
+					if self.error != "" or !self.rawStage(c)
+					{
+						ret
+					}
+					arm.value = self.homeCount + self.depth
 				}
-				if self.error != "" or !self.rawStage(c)
+				else if self.pairType(element)
 				{
-					ret
+					self.functionValueAs(c.more[0], element)
+					if !self.heapOwnedAs(c.more[0], element)
+					{
+						self.functionRetain(c)
+					}
+					if self.error != "" or !self.functionStage(c)
+					{
+						ret
+					}
+					arm.value = self.homeCount + self.depth - 1
 				}
-				arm.value = self.homeCount + self.depth
+				else
+				{
+					self.expression(c.more[0])
+					self.coerceDouble(self.types.Type(c.more[0]), element)
+					self.narrow(element)
+					if element.kind == check.TK.Bool
+					{
+						self.normaliseBoolean(0)
+					}
+					if arm.managed and !self.heapOwnedAs(c.more[0], element)
+					{
+						self.heapAcquire(c, element)
+					}
+					if self.error != "" or !self.rawStage(c)
+					{
+						ret
+					}
+					arm.value = self.homeCount + self.depth
+				}
 			}
+			payloadTotal += stride
 			append(arms, arm)
 		}
 		if len(arms) == 0
@@ -75,9 +126,13 @@ extend class AMD64LeafCode
 		}
 
 		count = len(arms)
+		for arm = arms
+		{
+			arm.offset += 32 * count
+		}
 		// Finish evaluating the operands before allocating. The runtime
 		// owns cancellation cleanup of the descriptors and inline payloads.
-		self.immediate(0, 40 * count)
+		self.immediate(0, 32 * count + payloadTotal)
 		if !self.rawStage(n)
 		{
 			ret
@@ -91,7 +146,11 @@ extend class AMD64LeafCode
 		block = self.homeCount + self.depth
 		for index, arm = arms
 		{
-			self.selectDescriptor(arm, block, index, count)
+			self.selectDescriptor(arm, block, index)
+			if arm.managed
+			{
+				self.selectRegisterManaged(arm, block)
+			}
 		}
 
 		if count != 2
@@ -127,32 +186,28 @@ extend class AMD64LeafCode
 			ret
 		}
 		choice = self.homeCount + self.depth
-		self.heapTemporary(choice, 10)
-		self.registers(amd64.TESTReg, 10, 10)
-		defaultValue = self.label()
-		stagedValue = self.label()
-		self.branch(amd64.Jcc, 8, defaultValue)
-		self.minimalImmediate(amd64.SHLImm, 10, 3)
-		self.heapTemporary(block, 11)
-		self.registers(amd64.ADDReg, 11, 10)
-		self.listMemory(amd64.MOVLoad, 11, 32 * count, 0)
-		self.branch(amd64.JMP, 0, stagedValue)
-		self.mark(defaultValue)
-		self.immediate(0, 0)
-		self.mark(stagedValue)
-		if !self.rawStage(n)
+		for index, arm = arms
 		{
-			ret
+			if !arm.managed
+			{
+				continue
+			}
+			self.selectForgetManaged(arm, block)
+			if arm.node.text == "send"
+			{
+				skip = self.label()
+				self.heapTemporary(choice, 10)
+				self.minimalImmediate(amd64.CMPImm, 10, index)
+				self.branch(amd64.Jcc, 4, skip)
+				self.selectReleasePayload(arm, block)
+				self.mark(skip)
+			}
 		}
-		self.channelCall(n, "coroChannelFree", [int64(7)], [block])
-		self.rawPop(10)
-		self.rawPop(0)
-		for self.depth > depth
-		{
-			self.rawPop(11)
-		}
+
+		branchDepth = self.depth
 		done = self.label()
 		defaultBody = self.label()
+		self.heapTemporary(choice, 0)
 		for index, arm = arms
 		{
 			self.minimalImmediate(amd64.CMPImm, 0, index)
@@ -161,35 +216,32 @@ extend class AMD64LeafCode
 		self.branch(amd64.JMP, 0, defaultBody)
 		for arm = arms
 		{
+			self.depth = branchDepth
 			self.mark(arm.label)
-			c = arm.node
-			if c.text == "recv" and len(c.extra) > 0
+			if arm.node.text == "recv"
 			{
-				target = c.extra[0]
-				self.registers(amd64.MOVReg, 0, 10)
-				typ = self.types.Type(target)
-				self.coerceDouble(arm.element, typ)
-				self.narrow(typ)
-				if arm.element.kind == check.TK.Bool
+				self.selectReceive(arm, block, depth)
+			}
+			else
+			{
+				self.channelCall(arm.node, "coroChannelFree", [int64(7)], [block])
+				for self.depth > depth
 				{
-					self.normaliseBoolean(0)
-				}
-				if target.boundGlobal != ""
-				{
-					self.globalMemory(amd64.MOVStore, target)
-				}
-				else if target.text != "_"
-				{
-					self.home(amd64.MOVStore, self.bindingSlot(target), 0)
-					self.storeRawPointerRole(target)
+					self.rawPop(11)
 				}
 			}
-			if !self.statements(c.tail)
+			if !self.statements(arm.node.tail)
 			{
 				self.branch(amd64.JMP, 0, done)
 			}
 		}
+		self.depth = branchDepth
 		self.mark(defaultBody)
+		self.channelCall(n, "coroChannelFree", [int64(7)], [block])
+		for self.depth > depth
+		{
+			self.rawPop(11)
+		}
 		if fallback != nil
 		{
 			self.statements(fallback.tail)
@@ -201,10 +253,10 @@ extend class AMD64LeafCode
 		self.mark(done)
 	}
 
-	fn selectDescriptor(arm:AMD64SelectArm, block:int64, index:int64, count:int64)
+	fn selectDescriptor(arm:AMD64SelectArm, block:int64, index:int64)
 	{
 		descriptor = index * 32
-		payload = count * 32 + index * 8
+		payload = arm.offset
 		send = int64(0)
 		if arm.node.text == "send"
 		{
@@ -219,14 +271,294 @@ extend class AMD64LeafCode
 		self.listMemory(amd64.MOVStore, 11, descriptor + 16 + 8 * send, 0)
 		self.listMemory(amd64.LEA, 11, payload, 0)
 		self.listMemory(amd64.MOVStore, 11, descriptor + 24 - 8 * send, 0)
+		if self.heapTupleType(arm.element)
+		{
+			if arm.value == 0
+			{
+				self.immediate(0, 0)
+				for off = int64(0); off < arm.size; off += 8
+				{
+					self.listMemory(amd64.MOVStore, 11, payload + off, 0)
+				}
+				ret
+			}
+			if !self.rawStage(arm.node)
+			{
+				ret
+			}
+			destination = self.homeCount + self.depth
+			self.copyInlineTuple(arm.value, destination, arm.size)
+			self.rawPop(11)
+			self.tupleRawFree(arm.node, arm.value)
+			ret
+		}
 		if arm.value == 0
 		{
 			self.immediate(0, 0)
+			self.listMemory(amd64.MOVStore, 11, payload, 0)
+			if self.pairType(arm.element)
+			{
+				self.listMemory(amd64.MOVStore, 11, payload + 8, 0)
+			}
+			ret
+		}
+		self.heapTemporary(arm.value, 0)
+		self.listMemory(amd64.MOVStore, 11, payload, 0)
+		if self.pairType(arm.element)
+		{
+			self.heapTemporary(arm.value + 1, 0)
+			self.listMemory(amd64.MOVStore, 11, payload + 8, 0)
+		}
+	}
+
+	fn selectRegisterManaged(arm:AMD64SelectArm, block:int64)
+	{
+		self.heapTemporary(block, 11)
+		self.listMemory(amd64.LEA, 11, arm.offset, 0)
+		if !self.rawStage(arm.node)
+		{
+			ret
+		}
+		address = self.homeCount + self.depth
+		release = self.channelPayloadRelease(arm.node, arm.element)
+		if release == 0
+		{
+			self.rawPop(11)
+			ret
+		}
+		self.immediate(0, 0)
+		if !self.rawStage(arm.node)
+		{
+			ret
+		}
+		freeFlag = self.homeCount + self.depth
+		self.channelCall(arm.node, "coroChannelRegister", [int64(7), 6, 2], [address, release, freeFlag])
+		self.rawPop(11)
+		self.rawPop(11)
+		self.rawPop(11)
+	}
+
+	fn selectForgetManaged(arm:AMD64SelectArm, block:int64)
+	{
+		self.heapTemporary(block, 11)
+		self.listMemory(amd64.LEA, 11, arm.offset, 0)
+		if !self.rawStage(arm.node)
+		{
+			ret
+		}
+		address = self.homeCount + self.depth
+		self.channelCall(arm.node, "coroChannelForget", [int64(7)], [address])
+		self.rawPop(11)
+	}
+
+	fn selectReleasePayload(arm:AMD64SelectArm, block:int64)
+	{
+		if self.heapTupleType(arm.element)
+		{
+			callback = self.inlineTupleRelease(arm.node, arm.element)
+			if callback == nil
+			{
+				ret
+			}
+			arguments = len(self.operations)
+			self.heapTemporary(block, 11)
+			self.listMemory(amd64.LEA, 11, arm.offset, 7)
+			self.heapCall(arm.node, callback, uint64(1) << 7, arguments)
+			ret
+		}
+		self.heapTemporary(block, 11)
+		self.listMemory(amd64.MOVLoad, 11, arm.offset, 0)
+		if self.pairType(arm.element)
+		{
+			self.listMemory(amd64.MOVLoad, 11, arm.offset + 8, 2)
+			self.pairRelease(arm.node, arm.element)
+			ret
+		}
+		self.heapRelease(arm.node, arm.element)
+	}
+
+	fn selectReceive(arm:AMD64SelectArm, block:int64, depth:int64)
+	{
+		c = arm.node
+		e = arm.element
+		if self.heapTupleType(e)
+		{
+			layout = self.listTupleLayout(c, e, new(map[string]bool))
+			if layout == nil
+			{
+				ret
+			}
+			box = self.listTupleAlloc(c, layout)
+			if box == 0
+			{
+				ret
+			}
+			self.heapTemporary(block, 11)
+			self.listMemory(amd64.LEA, 11, arm.offset, 0)
+			if !self.rawStage(c)
+			{
+				ret
+			}
+			source = self.homeCount + self.depth
+			self.copyInlineTuple(source, box, arm.size)
+			self.channelCall(c, "coroChannelFree", [int64(7)], [block])
+			self.heapTemporary(box, 0)
+			for self.depth > depth
+			{
+				self.rawPop(11)
+			}
+		}
+		else if self.pairType(e)
+		{
+			self.heapTemporary(block, 11)
+			self.listMemory(amd64.MOVLoad, 11, arm.offset, 0)
+			self.listMemory(amd64.MOVLoad, 11, arm.offset + 8, 2)
+			if !self.functionStage(c)
+			{
+				ret
+			}
+			payload = self.homeCount + self.depth - 1
+			self.channelCall(c, "coroChannelFree", [int64(7)], [block])
+			self.heapTemporary(payload, 0)
+			self.heapTemporary(payload + 1, 2)
+			for self.depth > depth
+			{
+				self.rawPop(11)
+			}
 		}
 		else
 		{
-			self.heapTemporary(arm.value, 0)
+			self.heapTemporary(block, 11)
+			self.listMemory(amd64.MOVLoad, 11, arm.offset, 0)
+			if !self.rawStage(c)
+			{
+				ret
+			}
+			payload = self.homeCount + self.depth
+			self.channelCall(c, "coroChannelFree", [int64(7)], [block])
+			self.heapTemporary(payload, 0)
+			for self.depth > depth
+			{
+				self.rawPop(11)
+			}
 		}
-		self.listMemory(amd64.MOVStore, 11, payload, 0)
+
+		if len(c.extra) == 0 or c.extra[0].text == "_"
+		{
+			if arm.managed
+			{
+				if self.pairType(e)
+				{
+					self.pairRelease(c, e)
+				}
+				else
+				{
+					self.heapRelease(c, e)
+				}
+			}
+			ret
+		}
+
+		if !e.nullable and (self.stringType(e) or self.heapRecordType(e) or self.setType(e))
+		{
+			ready = self.label()
+			self.registers(amd64.TESTReg, 0, 0)
+			self.branch(amd64.Jcc, 5, ready)
+			if self.stringType(e)
+			{
+				self.stringLiteral("")
+			}
+			else if self.heapRecordType(e)
+			{
+				self.valueZero(c, e)
+			}
+			else
+			{
+				self.setDefault(c, e)
+			}
+			self.mark(ready)
+		}
+
+		target = c.extra[0]
+		typ = self.types.Type(target)
+		if target.boundGlobal != ""
+		{
+			if self.heapGlobalType(self.module.globals[target.boundGlobal])
+			{
+				self.heapGlobalPublish(c, target)
+			}
+			else
+			{
+				self.coerceDouble(e, typ)
+				self.narrow(typ)
+				if e.kind == check.TK.Bool
+				{
+					self.normaliseBoolean(0)
+				}
+				self.globalMemory(amd64.MOVStore, target)
+			}
+			ret
+		}
+		if self.pairType(typ)
+		{
+			self.functionPublish(c, target)
+			ret
+		}
+		if self.heapRecordType(typ)
+		{
+			binding = self.types.Binding(target)
+			if binding == nil
+			{
+				self.fail(target, "record assignment requires an analysed local binding")
+				ret
+			}
+			if !self.rawStage(c)
+			{
+				ret
+			}
+			self.rawAddressTemporary()
+			slot = self.bindingSlot(target)
+			self.home(amd64.MOVLoad, slot, 10)
+			self.home(amd64.MOVLoad, self.valueRecords.flags[binding.identity], 2)
+			self.home(amd64.MOVStore, slot, 0)
+			self.valueFlag(binding.identity, true)
+			done = self.label()
+			self.registers(amd64.TESTReg, 2, 2)
+			self.branch(amd64.Jcc, 4, done)
+			self.registers(amd64.MOVReg, 0, 10)
+			self.valueFree(c, typ)
+			self.mark(done)
+			self.rawPop(0)
+			ret
+		}
+		if self.heapValueType(typ)
+		{
+			slot = self.bindingSlot(target)
+			if !self.rawStage(c)
+			{
+				ret
+			}
+			self.home(amd64.MOVLoad, slot, 11)
+			self.home(amd64.MOVStore, slot, 0)
+			self.registers(amd64.MOVReg, 0, 11)
+			if self.mapType(typ) and self.provenMapBindings[self.mapBindingIdentity(target)]
+			{
+				self.mapReferenceProven(c, typ, true, true)
+			}
+			else
+			{
+				self.heapRelease(c, typ)
+			}
+			self.rawPop(0)
+			ret
+		}
+		self.coerceDouble(e, typ)
+		self.narrow(typ)
+		if e.kind == check.TK.Bool
+		{
+			self.normaliseBoolean(0)
+		}
+		self.home(amd64.MOVStore, self.bindingSlot(target), 0)
+		self.storeRawPointerRole(target)
 	}
 }
