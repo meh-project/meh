@@ -1,4 +1,5 @@
 @mod gittest
+@inc compress/zlib
 @inc git
 @inc os
 @inc strings
@@ -216,4 +217,133 @@ fn testAuditHardening(t:test.Tester)
 	append(dupIdx.entries, e2)
 	_, se3 = git.EncodeIndex(dupIdx, 20)
 	t.expect(se3 != nil, "EncodeIndex rejects duplicate (name, stage)")
+}
+
+fn writeTestFile(path:string, data:[]byte) error
+{
+	f, e = os.Open(path, "w")
+	if e != nil
+	{
+		ret e
+	}
+	_, we = f.write(data)
+	ce = f.close()
+	if we != nil
+	{
+		ret we
+	}
+	ret ce
+}
+
+fn writeLooseGitObject(gitDir:string, kind:string, payload:[]byte) string, error
+{
+	id, e = git.ObjectID(kind, payload, 20)
+	if e != nil
+	{
+		ret "", e
+	}
+	header = strbytes(kind + " " + len(payload).str())
+	raw = new([]byte)
+	for b = header
+	{
+		append(raw, b)
+	}
+	append(raw, byte(0))
+	for b = payload
+	{
+		append(raw, b)
+	}
+	compressed = zlib.Deflate(raw)
+	dir = os.PathJoin(os.PathJoin(gitDir, "objects"), id[0:2])
+	os.Run(["mkdir", "-p", dir])
+	e = writeTestFile(os.PathJoin(dir, id[2:len(id)]), compressed)
+	if e != nil
+	{
+		ret "", e
+	}
+	ret id, nil
+}
+
+fn testConfigBareBooleanComments(t:test.Tester)
+{
+	raw = strbytes("[core]\n\tbare # inline hash comment\n\tprune ; inline semicolon comment\n")
+	cfg, e = git.ParseConfig(raw)
+	t.expect(e == nil and cfg != nil, "ParseConfig accepts inline comments on bare booleans")
+	bare = cfg.Last("core.bare")
+	prune = cfg.Last("core.prune")
+	t.expect(bare != nil and !bare.hasValue, "bare parsed as bare boolean")
+	t.expect(prune != nil and !prune.hasValue, "prune parsed as bare boolean")
+}
+
+fn testRemoteURLTagsAlternatesAndDanglingRefs(t:test.Tester)
+{
+	dir = makeGitTestDir("features")
+	defer removeGitTestDir(dir)
+
+	altObjDir = os.PathJoin(dir, "alt-objects")
+	repoDir = os.PathJoin(dir, "repo.git")
+	os.Run(["mkdir", "-p", altObjDir, os.PathJoin(repoDir, "objects/info"), os.PathJoin(repoDir, "refs/heads"), os.PathJoin(repoDir, "refs/tags")])
+
+	writeTestFile(os.PathJoin(repoDir, "HEAD"), strbytes("ref: refs/heads/main\n"))
+	cfgText = "[core]\n\trepositoryformatversion = 0\n\tbare # bare repo\n"
+	cfgText += "[remote \"origin\"]\n\turl = gh:meh/demo\n"
+	cfgText += "[remote \"other\"]\n\turl = gh:orb/tool\n"
+	cfgText += "[remote \"plain\"]\n\turl = https://example.com/a/b\n"
+	cfgText += "[url \"git@github.com:\"]\n\tinsteadOf = gh:\n"
+	cfgText += "[url \"https://github.com/meh-project/\"]\n\tinsteadOf = gh:meh/\n"
+	writeTestFile(os.PathJoin(repoDir, "config"), strbytes(cfgText))
+
+	// Alternates with comments and CRLF
+	altText = "# alternate comment\r\n\r\n" + altObjDir + "\r\n"
+	writeTestFile(os.PathJoin(repoDir, "objects/info/alternates"), strbytes(altText))
+
+	// Create tree + commit
+	treeID, e = writeLooseGitObject(repoDir, "tree", bytes(0))
+	t.expect(e == nil, "write empty tree")
+	commitBody = "tree " + treeID + "\nauthor Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\n\ninit\n"
+	commitID, e = writeLooseGitObject(repoDir, "commit", strbytes(commitBody))
+	t.expect(e == nil, "write commit")
+	writeTestFile(os.PathJoin(repoDir, "refs/heads/main"), strbytes(commitID + "\n"))
+
+	// Dangling symbolic ref should be skipped by References()
+	writeTestFile(os.PathJoin(repoDir, "refs/heads/dangling"), strbytes("ref: refs/heads/does-not-exist\n"))
+
+	// Lightweight tag
+	writeTestFile(os.PathJoin(repoDir, "refs/tags/v0.1.0"), strbytes(commitID + "\n"))
+
+	// Annotated tag without message body (single trailing newline)
+	noBodyTag = "object " + commitID + "\ntype commit\ntag v1.0.0\ntagger Test <t@example.com> 1700000000 +0000\n"
+	noBodyID, e = writeLooseGitObject(repoDir, "tag", strbytes(noBodyTag))
+	t.expect(e == nil, "write annotated tag without body")
+	writeTestFile(os.PathJoin(repoDir, "refs/tags/v1.0.0"), strbytes(noBodyID + "\n"))
+
+	// Annotated tag with pre-1970 negative timestamp
+	pre1970Tag = "object " + commitID + "\ntype commit\ntag v0.0.1\ntagger Early <e@example.com> -86400 +0000\n\nold\n"
+	pre1970ID, e = writeLooseGitObject(repoDir, "tag", strbytes(pre1970Tag))
+	t.expect(e == nil, "write pre-1970 annotated tag")
+	writeTestFile(os.PathJoin(repoDir, "refs/tags/v0.0.1"), strbytes(pre1970ID + "\n"))
+
+	repo, e = git.Open(repoDir)
+	t.expect(e == nil and repo != nil, "Open bare repo with alternates comments/CRLF and bare boolean comment")
+
+	originURL, e = repo.RemoteURL("origin")
+	t.expect(e == nil and originURL == "https://github.com/meh-project/demo", "RemoteURL applies longest insteadOf prefix")
+	otherURL, e = repo.RemoteURL("other")
+	t.expect(e == nil and otherURL == "git@github.com:orb/tool", "RemoteURL applies shorter insteadOf prefix")
+	plainURL, e = repo.RemoteURL("plain")
+	t.expect(e == nil and plainURL == "https://example.com/a/b", "RemoteURL leaves unmatched URL unchanged")
+	_, missingErr = repo.RemoteURL("nope")
+	t.expect(missingErr != nil, "RemoteURL returns error for unknown remote")
+
+	heads, e = repo.References("refs/heads/")
+	t.expect(e == nil and len(heads) == 1 and heads[0].name == "refs/heads/main", "References skips dangling symrefs")
+
+	tags, e = repo.Tags()
+	t.expect(e == nil and len(tags) == 3, "Tags lists all three tags")
+	if len(tags) == 3
+	{
+		t.expect(tags[0].name == "v0.0.1" and tags[0].annotated and tags[0].date == 0 and tags[0].targetID == commitID, "pre-1970 annotated tag clamped to 0 and peeled")
+		t.expect(tags[1].name == "v0.1.0" and !tags[1].annotated and tags[1].date == 0 and tags[1].targetID == commitID and tags[1].shortID == commitID[0:7], "lightweight tag entry")
+		t.expect(tags[2].name == "v1.0.0" and tags[2].annotated and tags[2].date == 1700000000 and tags[2].targetID == commitID and tags[2].shortID == commitID[0:7], "annotated tag without body parsed and peeled")
+	}
 }
